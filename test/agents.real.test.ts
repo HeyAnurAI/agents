@@ -3,8 +3,15 @@
  * person's own plan, on the cheapest model that will do. `pnpm test:real`, or one agent:
  * `pnpm test:real -t codex`.
  */
-import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import {
@@ -104,6 +111,41 @@ describe.each(IDS)("%s", (agent) => {
     // Asking a teammate is no question for the person.
     expect(asked.filter((r) => r.teammate === null)).toEqual([]);
     await session.close({ delete: true });
+  });
+});
+
+describe("a session that saves nothing", () => {
+  it.runIf(here.get("claude-code"))("leaves no trace of it on disk", async () => {
+    const mark = `mark-${String(Math.random()).slice(2)}`;
+    const open = {
+      agent: "claude-code",
+      cwd: folder(),
+      model: "claude-haiku-4-5-20251001",
+      tools: "none",
+      personalSettings: false,
+    } as const;
+    const holds = (file: string) => {
+      try {
+        return (
+          Date.now() - statSync(file).mtimeMs < 120_000 && readFileSync(file, "utf8").includes(mark)
+        );
+      } catch {
+        return false; // Gone since it was listed, as other sessions' files come and go.
+      }
+    };
+    const onDisk = () =>
+      readdirSync(path.join(homedir(), ".claude"), { recursive: true, withFileTypes: true })
+        .filter((f) => f.isFile() && holds(path.join(f.parentPath, f.name)))
+        .map((f) => f.name);
+    const unsaved = await agents.open({ ...open, save: false, thinking: "off" });
+    expect((await unsaved.send(`Say ${mark}`).result).text).toContain(mark);
+    await unsaved.close();
+    expect(onDisk()).toEqual([]);
+    // The same, saved: what looks for it does find it.
+    const saved = await agents.open(open);
+    await saved.send(`Say ${mark}`).result;
+    expect(onDisk().length).toBeGreaterThan(0);
+    await saved.close({ delete: true });
   });
 });
 

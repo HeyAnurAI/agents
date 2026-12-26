@@ -399,6 +399,8 @@ describe("a session", () => {
   it.each([
     [{ tools: "none" as const }],
     [{ personalSettings: false }],
+    [{ save: false }],
+    [{ thinking: "off" as const, model: "x" }],
     [{ instructions: "x" }],
     [{ directories: ["/tmp"] }],
     [{ mcpServers: [{ name: "x", url: "http://127.0.0.1" }] }],
@@ -672,6 +674,44 @@ describe("things that overlap", () => {
     agents.on(status);
     await open().catch(() => undefined);
     expect(status).toHaveBeenCalledOnce();
+  });
+});
+
+describe("a session that saves nothing", () => {
+  const nothing = { agent: "scripted", cwd, save: false } as const;
+
+  it("asks its agent for that, and has nothing to resume", async () => {
+    const { agent, agents } = run(() => "ok", {
+      definition: { strict: { noSaving: { x: { keep: false } } } },
+    });
+    const session = await agents.open(nothing);
+    await session.send("x").result;
+    expect(agent.requests.find((r) => r.method === "session/new")?.params._meta).toEqual({
+      x: { keep: false },
+    });
+    expect(() => session.saved).toThrow("isn't saved");
+    await expect(agents.open({ ...nothing, resume: session.id })).rejects.toMatchObject({
+      code: "unsupported",
+    });
+  });
+
+  it("isn't closed for being idle, since it couldn't open again", async () => {
+    const { agents } = run(() => "ok");
+    const session = await agents.open(nothing);
+    await session.send("x").result;
+    agents.setLimits({ sessions: 0, quietMs: 0, idleMs: 0 });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(session.live).toBe(true);
+  });
+
+  it("says it is lost when its agent stops, rather than start over", async () => {
+    const { agent, agents } = run(() => "ok");
+    const session = await agents.open(nothing);
+    await session.send("x").result;
+    const closed = new Promise<void>((r) => session.on((e) => e.type === "closed" && r()));
+    agent.crash();
+    await closed;
+    expect(await code(session.send("y").result)).toBe("resume-failed");
   });
 });
 

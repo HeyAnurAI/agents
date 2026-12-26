@@ -132,6 +132,12 @@ function adapted<Id extends string>(
 const metaOf = (call: Raw, key: string): Raw | undefined =>
   (call._meta as Record<string, Raw> | undefined)?.[key];
 
+/**
+ * The models Claude Code can run without thinking, each measured. Haiku 5.5 isn't one: told not
+ * to think, it still does in most sessions (Claude Code 2.1.358, 2026-12-26).
+ */
+const CAN_NOT_THINK = /^claude-haiku-4-5/;
+
 /** Claude Code, through `@agentclientprotocol/claude-agent-acp`. */
 export function claudeCode(options: AdapterOptions = {}): AgentDefinition<"claude-code"> {
   return {
@@ -153,6 +159,12 @@ export function claudeCode(options: AdapterOptions = {}): AgentDefinition<"claud
       noPersonalSettings: {
         claudeCode: { options: { settingSources: [], strictMcpConfig: true } },
       },
+      noSaving: { claudeCode: { options: { persistSession: false } } },
+      // It starts on the model: one changed to later can go on thinking.
+      noThinking: ({ model }) =>
+        model && CAN_NOT_THINK.test(model)
+          ? { claudeCode: { options: { model, thinking: { type: "disabled" } } } }
+          : null,
     },
     serverOf: (call) => {
       const name = metaOf(call, "claudeCode")?.toolName;
@@ -175,6 +187,7 @@ export function codex(options: AdapterOptions = {}): AgentDefinition<"codex"> {
       },
       options,
     ),
+    strict: { noSaving: { codex: { ephemeral: true } } },
     // It opens on the model the person's config names, even one it no longer runs.
     models: async (ask) => {
       const said = (await ask("_providers/models")) as { knownModels?: { id?: unknown }[] } | null;
