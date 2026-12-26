@@ -152,6 +152,65 @@ describe("a turn", () => {
   });
 });
 
+describe("an answer as JSON", () => {
+  const json = {
+    type: "object",
+    properties: { fee: { type: "number" }, paid: { type: "string" } },
+    required: ["fee"],
+    additionalProperties: false,
+  };
+  const answers = (...said: string[]) => {
+    const prompts: string[] = [];
+    const { open } = run(({ prompt }) => {
+      prompts.push(prompt);
+      return said.shift() ?? "";
+    });
+    return { open, prompts };
+  };
+
+  it.each([
+    ['{"fee": 15}'],
+    ['```json\n{"fee": 15}\n```'],
+    ['Here it is:\n{"fee": 15}\nAnything else?'],
+  ])("is read from %j", async (said) => {
+    const { open, prompts } = answers(said);
+    const { json: value } = await (await open()).send("The fee?", { json }).result;
+    expect(value).toEqual({ fee: 15 });
+    expect(prompts[0]).toContain('"required":["fee"]');
+  });
+
+  it("is asked for again once, saying what is wrong", async () => {
+    const { open, prompts } = answers('{"fee": "15"}', '{"fee": 15}');
+    const result = await (await open()).send("The fee?", { json }).result;
+    expect(result).toMatchObject({ json: { fee: 15 }, text: '{"fee": 15}' });
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("fee: Invalid input: expected number");
+  });
+
+  it("fails when it is wrong twice, and the session goes on", async () => {
+    const { open } = answers("no", "still no", "fine");
+    const session = await open();
+    expect(await code(session.send("The fee?", { json }).result)).toBe("invalid-answer");
+    expect(await session.send("Hi").result).toMatchObject({ text: "fine", json: null });
+  });
+
+  it("is null when the turn is cancelled", async () => {
+    const { open } = run(({ signal }) => until(signal));
+    const turn = (await open()).send("The fee?", { json });
+    await new Promise((r) => setTimeout(r, 10));
+    turn.cancel();
+    expect(await turn.result).toMatchObject({ stopReason: "cancelled", json: null });
+  });
+
+  it("refuses a schema it can't check, sending nothing", async () => {
+    const { open, prompts } = answers("x");
+    const session = await open();
+    expect(await code(session.send("Hi", { json: { type: "nope" } }).result)).toBe("unsupported");
+    expect(prompts).toEqual([]);
+    expect((await session.send("Hi").result).text).toBe("x");
+  });
+});
+
 describe("tool calls and other events", () => {
   it("carry all that is known, not only what changed", async () => {
     const { open } = run(async function* ({ update }) {

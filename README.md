@@ -90,6 +90,24 @@ own. In a packaged app, leave that copy out.
 Each has the agent's own message as `raw`, where there was one. `session.on(listener)` hears every
 event, also between turns.
 
+### An answer as JSON
+
+Give `send` a [JSON Schema](https://json-schema.org), and `result.json` is the answer, checked
+against it. It works with every agent.
+
+```ts
+const { json } = await session.send("What fee did they agree to refund?", {
+  json: {
+    type: "object",
+    properties: { amount: { type: "number" }, reference: { type: ["string", "null"] } },
+    required: ["amount", "reference"],
+  },
+}).result;
+```
+
+An answer that doesn't match goes back to the agent once, with what is wrong. If the next one
+doesn't match either, the turn fails with `invalid-answer`.
+
 ## Permission
 
 An agent asks before some of what it does. Your `permission` function answers; without one, the
@@ -220,6 +238,7 @@ of its own, and requests from web pages are refused.
 
 Everything thrown is an `AgentError`, with a `message` for a person and a `code` for your app:
 `not-installed`, `too-old`, `adapter-missing`, `sign-in-required`, `usage-limit` (with `resetsAt`),
+`invalid-answer`,
 `resume-failed`, `unsupported`, `busy`, `stopped`, `closed`, `failed`.
 
 ## Your own agent
