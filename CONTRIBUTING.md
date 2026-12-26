@@ -18,6 +18,13 @@ the session or the connection.
 What belongs here: whatever an app that runs agents would want, whoever wrote it. What to do with
 an agent, such as roles, workflows or prompts, is the app's.
 
+## Releasing
+
+From a clean `main` that's up to date, `pnpm release patch`, `minor` or `major` works out the next
+version, tests it, dates the changelog's Unreleased section, and pushes the commit and its tag.
+The tag's workflow (`.github/workflows/release.yml`) tests it again, publishes it to npm, and makes
+its GitHub Release. Before 1.0, a minor release may break what came before.
+
 ## Reporting
 
 Bugs and ideas go in [issues](https://github.com/HeyAnurAI/agents/issues); security issues are
