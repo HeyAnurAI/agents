@@ -5,6 +5,8 @@ before 1.0, a minor release may change the interface, and says how here.
 
 ## Unreleased
 
+## 0.1.1 (2026-12-26)
+
 ### Fixed
 
 - An agent that lists its models late (Kiro) no longer loses the list when it then names one alone.
