@@ -16,5 +16,5 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "include": ["src", "test", "examples", "vitest.config.ts", "vitest.real.config.ts"]
+  "include": ["src", "test", "evals", "examples", "vitest.config.ts", "vitest.real.config.ts"]
 }

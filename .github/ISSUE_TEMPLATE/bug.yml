@@ -1,0 +1,30 @@
+name: Bug
+description: Something doesn't work as the README says it should.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: How to make it happen
+      description: The smallest code or steps that show it.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: "@heyanurai/agents, Node, the agent and its version, and OS. For example: 0.1.0, Node 24, Codex 0.174.0, macOS 26."
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Errors, with their `code` and `cause`.
+      render: text

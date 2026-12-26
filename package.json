@@ -36,7 +36,6 @@
   },
   "files": [
     "dist",
-    "docs",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
@@ -55,6 +54,7 @@
     "build": "node scripts/build.mjs",
     "typecheck": "tsc",
     "test": "pnpm build && tsc && vitest run",
+    "eval": "node evals/run.ts",
     "test:real": "vitest run --config vitest.real.config.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
@@ -81,5 +81,17 @@
     "typescript": "6.0.3",
     "typescript-eslint": "8.76.0",
     "vitest": "5.1.2"
+  },
+  "peerDependencies": {
+    "@agentclientprotocol/claude-agent-acp": ">=0.117",
+    "@agentclientprotocol/codex-acp": ">=2.16"
+  },
+  "peerDependenciesMeta": {
+    "@agentclientprotocol/claude-agent-acp": {
+      "optional": true
+    },
+    "@agentclientprotocol/codex-acp": {
+      "optional": true
+    }
   }
 }

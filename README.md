@@ -1,0 +1,252 @@
+# @heyanurai/agents
+
+Run the coding agents people already have, Claude Code, Codex, Kiro and others, from your
+TypeScript app through one interface, and let them work together.
+
+Each agent is the person's own install, with their own sign-in and plan. The library finds it,
+starts it, and speaks the [Agent Client Protocol](https://agentclientprotocol.com) (ACP) to it.
+Your app brings the screen and the rules.
+
+```ts
+import { Agents, claudeCode, codex } from "@heyanurai/agents";
+
+const agents = new Agents({
+  agents: [claudeCode(), codex()],
+  permission: async (request) => ((await askThePerson(request)) ? "allow" : "reject"),
+});
+
+const session = await agents.open({ agent: "claude-code", cwd: "/path/to/project" });
+
+const turn = session.send("Why does the login test fail?");
+for await (const event of turn) {
+  if (event.type === "text") process.stdout.write(event.text);
+}
+const { text, stopReason, usage } = await turn.result;
+
+await agents.close();
+```
+
+> **Not on npm yet.** To try it, clone this repo, run `pnpm install && pnpm build`, and add it to
+> your project with `pnpm add link:../agents`.
+
+## Agents
+
+| Agent               | In code         | Tried with this library |
+| ------------------- | --------------- | ----------------------- |
+| Claude Code         | `claudeCode()`  | Yes, on macOS           |
+| Codex               | `codex()`       | Yes, on macOS           |
+| Kiro                | `kiro()`        | Yes, on macOS           |
+| Grok Build          | `grok()`        | Not yet                 |
+| GitHub Copilot CLI  | `copilot()`     | Not yet                 |
+| OpenCode            | `opencode()`    | Not yet                 |
+| Google Antigravity  | `antigravity()` | Not yet                 |
+| Any that speaks ACP | `acpAgent()`    |                         |
+
+Claude Code and Codex speak ACP through an adapter, a package you install beside this one:
+
+```sh
+npm install @agentclientprotocol/claude-agent-acp   # Claude Code
+npm install @agentclientprotocol/codex-acp          # Codex
+```
+
+Each brings a copy of its agent (over 300 MB) that this library doesn't use: it runs the person's
+own. In a packaged app, leave that copy out.
+
+`await agents.list()` says which agents can run here, their versions, and why the others can't.
+
+## A turn
+
+`session.send(message)` returns a turn at once. Read its events, await `turn.result`, or both.
+
+- Events are kept, so a late reader misses nothing. Leaving the loop early doesn't cancel the turn.
+- `turn.cancel()`, or aborting the `signal` given to `send`, ends it normally with
+  `stopReason: "cancelled"`.
+- A failure is the same `AgentError` in the loop and in `result`. Reading only one is safe.
+- One turn runs at a time in a session: a second `send` fails with `busy`. After a cancel, it waits
+  for the old turn to end.
+- `result.text` is the agent's last message, its answer. `result.allText` is everything it said.
+
+| Event              | What                                                                                 |
+| ------------------ | ------------------------------------------------------------------------------------ |
+| `text`             | A piece of the reply                                                                 |
+| `thought`          | A piece of the agent's reasoning, where it shows it                                  |
+| `tool`             | A tool call, with all that is known of it so far: title, kind, status, input, output |
+| `plan`             | The agent's task list                                                                |
+| `context`          | How full its context is: `used` of `size` tokens                                     |
+| `compaction`       | It summarised its context                                                            |
+| `choices`          | Its models, modes or efforts changed                                                 |
+| `teammate`         | What a [teammate](#agents-working-together) is doing                                 |
+| `opened`, `closed` | The session opened or closed in its agent                                            |
+| `notice`           | Something your app may want to show                                                  |
+| `other`            | Anything else the agent sent                                                         |
+
+Each has the agent's own message as `raw`, where there was one. `session.on(listener)` hears every
+event, also between turns.
+
+## Permission
+
+An agent asks before some of what it does. Your `permission` function answers; without one, the
+answer is always no.
+
+```ts
+permission: async ({ tool, options, teammate, signal }) => {
+  // "allow" (this once), "reject", "cancel", or one of the agent's own: { option: options[0].id }
+};
+```
+
+`signal` aborts when the question no longer matters, so a dialog can close itself.
+
+**A permission is only what the agent chooses to ask.** Its own settings and mode decide that, and
+this library can't stop an agent that doesn't ask. It is not a sandbox.
+
+## Sessions
+
+```ts
+await agents.open({
+  agent: "codex",
+  cwd, // an absolute path; this process's folder when left out
+  model: "gpt-6-luna",
+  effort: "low",
+  mode: "read-only",
+  instructions: "Answer in French.", // added to the agent's own
+  directories: ["/another/folder"],
+  mcpServers: [{ name: "db", command: "my-db-mcp" }],
+});
+```
+
+- **Models and modes:** `await agents.choices("codex", { cwd })` lists what an agent offers, for a
+  menu. `session.choices` is a session's own, and `session.set({ model, effort, mode })` changes them.
+- **Resume:** store `session.saved`, a small JSON object, and `agents.open({ resume: saved })`
+  continues it, after a restart too. Old messages aren't sent again: keep what you want to show.
+- **Many at once:** an agent runs as one process with many sessions. Past eight, idle ones close to
+  save memory, and open again by themselves with their next message (`limits`, `agents.setLimits`).
+- **What an agent can't do** fails with `unsupported` when the session opens. It is never left out
+  quietly.
+
+### An agent that only talks
+
+For a voice or phone agent, with no tools and nothing of the person's own setup:
+
+```ts
+const session = await agents.open({
+  agent: "claude-code",
+  tools: "none",
+  personalSettings: false,
+  instructions: { replace: "You are on a phone call. Answer in one sentence." },
+});
+```
+
+Claude Code is the one built-in agent that can promise this today. With
+[`@heyanurai/voice`](https://github.com/HeyAnurAI/voice), it is a voice agent:
+
+```ts
+import { serve } from "@heyanurai/voice/node";
+
+await serve({
+  agent: async function* (line, { signal }) {
+    for await (const event of session.send(line, { signal })) {
+      if (event.type === "text") yield event.text;
+    }
+  },
+});
+```
+
+## Agents working together
+
+**Your code decides.** Sessions are ordinary objects, so a review loop is ordinary code.
+
+```ts
+const draft = await writer.send("Write the migration.").result;
+const review = await reviewer.send(`Review this change:\n${draft.text}`).result;
+```
+
+**The agent decides.** Give a session a team, and it can ask for help when it wants it.
+
+```ts
+const lead = await agents.open({
+  agent: "claude-code",
+  cwd,
+  team: {
+    reviewer: { agent: "codex", about: "Reviews a change and finds bugs." },
+    tester: { agent: "kiro", about: "Writes and runs tests." },
+  },
+});
+```
+
+- A teammate takes the same options as a session, plus `about`: how the lead decides whom to ask.
+- Different teammates can work at once. Each remembers what it was asked before.
+- What they do arrives as `teammate` events, and their permission requests come to your function
+  with the teammate's name. Asking a teammate needs no permission.
+- When the lead's turn ends or is cancelled, so is what its teammates are still doing.
+- `about` is a description, not a rule: "doesn't edit" there stops nothing. Everyone works in the
+  lead's folder unless given a `cwd` of their own.
+- An agent has to reach MCP servers by URL to have a team. A teammate can't have a team itself.
+
+The tools come from a server inside your app that listens on 127.0.0.1 only. Each session has a key
+of its own, and requests from web pages are refused.
+
+## Signing in
+
+`await agents.auth("codex")` says whether the person is signed in and the ways to do it.
+`agents.signIn("codex", method, { onUrl, signal })` runs one, which opens their browser.
+
+## Errors
+
+Everything thrown is an `AgentError`, with a `message` for a person and a `code` for your app:
+`not-installed`, `too-old`, `adapter-missing`, `sign-in-required`, `usage-limit` (with `resetsAt`),
+`resume-failed`, `unsupported`, `busy`, `stopped`, `closed`, `failed`.
+
+## Your own agent
+
+```ts
+import { acpAgent } from "@heyanurai/agents";
+
+const mine = acpAgent({ id: "my-agent", name: "My Agent", command: "my-agent", args: ["acp"] });
+```
+
+An agent is a plain object, the built-in ones too, so you change one by spreading it:
+
+```ts
+const guarded = {
+  ...claudeCode(),
+  // Goes with each session. `context` is whatever you gave `open`.
+  session: ({ context }) => ({ meta: guardFor(context) }),
+  // Runs once the session has its ID, before anything is sent. Throwing closes it.
+  opened: async (id, { context }) => checkGuard(id, context),
+};
+```
+
+The parts are described in [`src/types.ts`](src/types.ts), under `AgentDefinition`.
+
+## In a packaged app
+
+- **Electron:** use it in the main process or a utility process. The adapters run with Electron as
+  Node. When they aren't in `node_modules`, say where: `claudeCode({ adapter: "/path/to/index.js" })`.
+- **PATH:** an app opened from the Dock doesn't have a terminal's PATH, so the library reads it once
+  from the person's login shell.
+- **Bun:** the adapters run with Bun when your app does.
+
+## Testing your app
+
+`scriptedAgent` is an agent that does as your test says. Everything else is real.
+
+```ts
+import { scriptedAgent } from "@heyanurai/agents/testing";
+
+const agent = scriptedAgent({
+  id: "claude-code",
+  reply: async function* ({ prompt, ask }) {
+    yield (await ask("Run the tests")) ? "They pass." : "I wasn't allowed to.";
+  },
+});
+const agents = new Agents({ agents: [agent] });
+```
+
+## Requirements
+
+Node 22 or newer, or Electron or Bun of the same age. It doesn't run in a browser. The tests run on
+macOS, Linux and Windows; real agents have been tried on macOS only.
+
+## License
+
+[Apache-2.0](LICENSE)
