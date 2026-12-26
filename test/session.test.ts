@@ -1,0 +1,473 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Agents, AgentError, type SessionEvent, type PermissionHandler } from "../src/index.ts";
+import { scriptedAgent, type ScriptedAgentOptions } from "../src/testing/index.ts";
+
+const cwd = process.cwd();
+const opened: { close(): Promise<void> }[] = [];
+function run(
+  reply: ScriptedAgentOptions<"scripted">["reply"],
+  more: Partial<ScriptedAgentOptions<"scripted">> & { permission?: PermissionHandler } = {},
+) {
+  const { permission, ...rest } = more;
+  const agent = scriptedAgent({ reply, ...rest });
+  const agents = new Agents({ agents: [agent], ...(permission ? { permission } : {}) });
+  opened.push(agents);
+  return { agent, agents, open: () => agents.open({ agent: "scripted", cwd }) };
+}
+afterEach(async () => {
+  vi.useRealTimers();
+  await Promise.all(opened.splice(0).map((a) => a.close()));
+});
+const until = (signal: AbortSignal) =>
+  new Promise<string>((r) => signal.addEventListener("abort", () => r(""), { once: true }));
+const code = (p: Promise<unknown>) =>
+  p.then(
+    () => "none",
+    (e: unknown) => (e as AgentError).code,
+  );
+const tool = (u: object) => ({ sessionUpdate: "tool_call_update", toolCallId: "t1", ...u });
+
+describe("a turn", () => {
+  it("streams its text and gives it whole", async () => {
+    const { open } = run(async function* () {
+      yield "Hello, ";
+      yield "you.";
+    });
+    const turn = (await open()).send("Hi");
+    const said: string[] = [];
+    for await (const e of turn) if (e.type === "text") said.push(e.text);
+    expect(said).toEqual(["Hello, ", "you."]);
+    expect(await turn.result).toMatchObject({ text: "Hello, you.", stopReason: "end_turn" });
+  });
+
+  it("gives every reader all of it, late ones too", async () => {
+    const { open } = run(() => "once");
+    const turn = (await open()).send("Hi");
+    await turn.result;
+    for (let i = 0; i < 2; i++) {
+      const types: string[] = [];
+      for await (const e of turn) types.push(e.type);
+      expect(types).toEqual(["text"]);
+    }
+  });
+
+  it("answers with its last message, after what it said while working", async () => {
+    const { open } = run(async function* ({ update }) {
+      yield "Looking.";
+      await update({ ...tool({ status: "completed" }), sessionUpdate: "tool_call", title: "Read" });
+      yield "Found it.";
+    });
+    expect(await (await open()).send("Hi").result).toMatchObject({
+      text: "Found it.",
+      allText: "Looking.Found it.",
+    });
+  });
+
+  it("isn't cancelled by a reader that leaves early", async () => {
+    const { open } = run(async function* () {
+      yield "a";
+      yield "b";
+    });
+    const turn = (await open()).send("Hi");
+    for await (const _ of turn) break;
+    expect((await turn.result).text).toBe("ab");
+  });
+
+  it("fails the same in its events and its result, and unread is no crash", async () => {
+    const crashes = vi.fn();
+    process.on("unhandledRejection", crashes);
+    const { open } = run(() => Promise.reject(new Error("no luck")));
+    const session = await open();
+    const turn = session.send("Hi");
+    await expect(
+      (async () => {
+        for await (const _ of turn);
+      })(),
+    ).rejects.toMatchObject({ code: "failed", message: "no luck" });
+    await expect(turn.result).rejects.toBeInstanceOf(AgentError);
+    session.send("again");
+    await new Promise((r) => setTimeout(r, 30));
+    process.off("unhandledRejection", crashes);
+    expect(crashes).not.toHaveBeenCalled();
+  });
+
+  it("refuses a second at once", async () => {
+    const { open } = run(({ signal }) => until(signal));
+    const session = await open();
+    const first = session.send("one");
+    expect(await code(session.send("two").result)).toBe("busy");
+    first.cancel();
+    expect((await first.result).stopReason).toBe("cancelled");
+  });
+
+  it("waits for a cancelled one, then sends the next", async () => {
+    const { open } = run(({ prompt, signal }) => (prompt === "one" ? until(signal) : "two done"));
+    const session = await open();
+    const first = session.send("one");
+    await new Promise((r) => setTimeout(r, 10));
+    first.cancel();
+    const second = session.send("two");
+    expect((await first.result).stopReason).toBe("cancelled");
+    expect((await second.result).text).toBe("two done");
+  });
+
+  it("never sends a message cancelled before it was sent", async () => {
+    const { agent, open } = run(() => "x");
+    const session = await open();
+    expect((await session.send("Hi", { signal: AbortSignal.abort() }).result).stopReason).toBe(
+      "cancelled",
+    );
+    const turn = session.send("Hi");
+    turn.cancel();
+    expect((await turn.result).stopReason).toBe("cancelled");
+    expect(agent.requests.some((r) => r.method === "session/prompt")).toBe(false);
+  });
+
+  it("gives up on an agent that won't stop, and the next message still works", async () => {
+    let stuck = true;
+    const { open } = run(() => (stuck ? new Promise<string>(() => undefined) : "back"));
+    const session = await open();
+    const turn = session.send("Hi");
+    await new Promise((r) => setTimeout(r, 10));
+    vi.useFakeTimers();
+    turn.cancel();
+    const ended = code(turn.result);
+    await vi.advanceTimersByTimeAsync(46_000);
+    expect(await ended).toBe("stopped");
+    vi.useRealTimers();
+    stuck = false;
+    expect((await session.send("Hi").result).text).toBe("back");
+  });
+
+  it("says a used-up plan and until when", async () => {
+    const resetsAt = "2027-01-01T00:00:00.000Z";
+    const { open } = run(() => {
+      throw Object.assign(new Error("Quota exceeded"), { code: -32003, data: { resetsAt } });
+    });
+    await expect((await open()).send("Hi").result).rejects.toMatchObject({
+      code: "usage-limit",
+      resetsAt,
+    });
+  });
+});
+
+describe("tool calls and other events", () => {
+  it("carry all that is known, not only what changed", async () => {
+    const { open } = run(async function* ({ update }) {
+      await update({
+        ...tool({ title: "Read a.md", kind: "read", rawInput: { path: "a.md" } }),
+        sessionUpdate: "tool_call",
+        locations: [{ path: "/x/a.md" }],
+      });
+      await update(tool({ status: "completed", rawOutput: "text" }));
+      yield "ok";
+    });
+    const seen: SessionEvent[] = [];
+    for await (const e of (await open()).send("Hi")) seen.push(e);
+    expect(seen[1]).toMatchObject({
+      type: "tool",
+      tool: { title: "Read a.md", kind: "read", status: "completed", output: "text" },
+    });
+    expect(seen[1]).toMatchObject({ tool: { files: ["/x/a.md"], input: { path: "a.md" } } });
+  });
+
+  it("pass on an update the protocol library doesn't know", async () => {
+    const { open } = run(async function* ({ update }) {
+      await update({ sessionUpdate: "from_the_future", x: 1 });
+      yield "ok";
+    });
+    const seen: SessionEvent[] = [];
+    for await (const e of (await open()).send("Hi")) seen.push(e);
+    expect(seen[0]).toMatchObject({ type: "other", raw: { sessionUpdate: "from_the_future" } });
+  });
+
+  it("reach a listener between turns", async () => {
+    let later: (() => Promise<void>) | undefined;
+    const { open } = run(({ update }) => {
+      later = () => update({ sessionUpdate: "usage_update", used: 5, size: 10 });
+      return "ok";
+    });
+    const session = await open();
+    await session.send("Hi").result;
+    const heard: SessionEvent[] = [];
+    session.on((e) => heard.push(e));
+    await later?.();
+    await vi.waitFor(() => expect(heard[0]).toMatchObject({ type: "context", used: 5, size: 10 }));
+  });
+});
+
+describe("permission", () => {
+  const asks: ScriptedAgentOptions<"scripted">["reply"] = async ({ ask }) =>
+    (await ask("Run rm")) ? "ran" : "refused";
+
+  it("is refused with no one to ask", async () => {
+    expect((await (await run(asks).open()).send("Hi").result).text).toBe("refused");
+  });
+
+  it.each([
+    ["allow", "yes"],
+    ["reject", "no"],
+    ["cancel", null],
+    [{ option: "always" }, "always"],
+    [{ option: "made up" }, "no"],
+  ] as const)("answers %j with the agent's own option", async (answer, option) => {
+    const { open } = run(asks, {
+      permission: () => answer,
+    });
+    const session = await open();
+    expect((await session.send("Hi").result).text).toBe(
+      option === "yes" || option === "always" ? "ran" : "refused",
+    );
+  });
+
+  it("is refused, and said, when the app's question fails", async () => {
+    const { open } = run(asks, {
+      permission: () => {
+        throw new Error("dialog broke");
+      },
+    });
+    const turn = (await open()).send("Hi");
+    const notices: string[] = [];
+    for await (const e of turn) if (e.type === "notice") notices.push(e.message);
+    expect((await turn.result).text).toBe("refused");
+    expect(notices[0]).toContain("dialog broke");
+  });
+
+  it("knows the call from what came before it, and is withdrawn by a cancel", async () => {
+    let request: Parameters<PermissionHandler>[0] | undefined;
+    const { open } = run(
+      async ({ ask, update }) => {
+        await update({
+          ...tool({ title: "Edit" }),
+          sessionUpdate: "tool_call",
+          rawInput: { f: 1 },
+        });
+        return String(await ask("", { toolCallId: "t1", title: undefined }));
+      },
+      {
+        permission: (r) => {
+          request = r;
+          return new Promise(() => undefined);
+        },
+      },
+    );
+    const turn = (await open()).send("Hi");
+    await vi.waitFor(() => expect(request).toBeDefined());
+    expect(request?.tool).toMatchObject({ title: "Edit", input: { f: 1 } });
+    expect(request?.signal.aborted).toBe(false);
+    turn.cancel();
+    expect(request?.signal.aborted).toBe(true);
+    expect((await turn.result).stopReason).toBe("cancelled");
+  });
+});
+
+describe("a session", () => {
+  const model = (values: string[], currentValue = values[0]) => ({
+    id: "m",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue,
+    options: values.map((value) => ({ value, name: value })),
+  });
+
+  it("resumes from what was saved, without its history", async () => {
+    const { agent, agents, open } = run(() => "ok");
+    const first = await open();
+    await first.send("Hi").result;
+    const saved = structuredClone(first.saved);
+    await first.close();
+    const again = await agents.open({ resume: saved });
+    expect(again.id).toBe(first.id);
+    expect((await again.send("more").result).text).toBe("ok");
+    expect(agent.requests.map((r) => r.method)).toContain("session/resume");
+  });
+
+  it("leaves out the history an agent says again as it loads", async () => {
+    const { agents, open } = run(() => "ok", {
+      capabilities: { loadSession: true },
+    });
+    const first = await open();
+    await first.send("Hi").result;
+    await first.close();
+    const again = await agents.open({ resume: first.saved });
+    expect((await again.send("x").result).allText).toBe("ok");
+  });
+
+  it("says when it can't be resumed, and sends nothing", async () => {
+    const { agent, agents } = run(() => "ok");
+    expect(await code(agents.open({ agent: "scripted", cwd, resume: "gone" }))).toBe(
+      "resume-failed",
+    );
+    expect(agent.requests.some((r) => r.method === "session/prompt")).toBe(false);
+  });
+
+  it("sends a message again when its agent had lost the session, once", async () => {
+    const { agent, open } = run(({ prompt }) => prompt);
+    const session = await open();
+    await session.send("one").result;
+    agent.forget();
+    expect((await session.send("two").result).text).toBe("two");
+  });
+
+  it("opens again after its agent crashed", async () => {
+    const { agent, agents, open } = run(({ prompt, signal }) =>
+      prompt === "hang" ? until(signal) : prompt,
+    );
+    const status: unknown[] = [];
+    agents.on((e) => e.type === "status" && status.push(e.running));
+    const session = await open();
+    const turn = session.send("hang");
+    await new Promise((r) => setTimeout(r, 10));
+    agent.crash();
+    expect(await code(turn.result)).toBe("stopped");
+    expect((await session.send("back").result).text).toBe("back");
+    expect(status).toEqual([true, false, true]);
+  });
+
+  it("sets what was picked, and again whenever it opens", async () => {
+    const { agent, open } = run(() => "ok", { configOptions: [model(["a", "b", "c"])] });
+    const session = await open();
+    await session.set({ model: "b" });
+    expect(session.choices[0]?.current).toBe("b");
+    await session.send("x").result;
+    const closed = new Promise<void>((r) => session.on((e) => e.type === "closed" && r()));
+    agent.crash();
+    await closed;
+    await session.send("y").result;
+    expect(session.choices[0]?.current).toBe("b");
+    await expect(session.set({ model: "z" })).rejects.toThrow("It offers: a, b, c");
+    await expect(session.set({ effort: "high" })).rejects.toMatchObject({ code: "unsupported" });
+  });
+
+  it("moves off a model its agent no longer runs, and doesn't offer it", async () => {
+    const { open } = run(() => "ok", {
+      configOptions: [model(["old", "new"])],
+      definition: { models: () => Promise.resolve(["new"]) },
+    });
+    const session = await open();
+    expect(session.choices[0]).toMatchObject({ current: "new" });
+    expect(session.choices[0]?.values.map((v) => v.value)).toEqual(["new"]);
+  });
+
+  it("passes on instructions, folders and servers", async () => {
+    const { agent, agents } = run(() => "ok");
+    await agents.open({
+      agent: "scripted",
+      cwd,
+      instructions: { replace: "Only talk." },
+      directories: ["/tmp"],
+      mcpServers: [{ name: "x", command: "x", env: { A: "1" } }],
+    });
+    expect(agent.requests.find((r) => r.method === "session/new")?.params).toMatchObject({
+      systemPrompt: { mode: "override", content: [{ type: "text", text: "Only talk." }] },
+      additionalDirectories: ["/tmp"],
+      mcpServers: [{ name: "x", command: "x", args: [], env: [{ name: "A", value: "1" }] }],
+    });
+  });
+
+  it.each([
+    [{ tools: "none" as const }],
+    [{ personalSettings: false }],
+    [{ instructions: "x" }],
+    [{ directories: ["/tmp"] }],
+    [{ mcpServers: [{ name: "x", url: "http://127.0.0.1" }] }],
+  ])("won't open when its agent can't do %j", async (options) => {
+    const { agent, agents } = run(() => "ok", { capabilities: {}, definition: { supports: {} } });
+    expect(await code(agents.open({ agent: "scripted", cwd, ...options }))).toBe("unsupported");
+    expect(agent.requests.some((r) => r.method === "session/new")).toBe(false);
+  });
+
+  it("closes when the agent's own check of it fails, before anything is sent", async () => {
+    const context = { guard: 1 };
+    const seen = vi.fn(() => Promise.reject(new Error("no guard")));
+    const { agent, agents } = run(() => "ok", { definition: { opened: seen } });
+    await expect(agents.open({ agent: "scripted", cwd, context })).rejects.toThrow("no guard");
+    expect(seen).toHaveBeenCalledWith("session-1", expect.objectContaining({ context }));
+    expect(agent.requests.slice(-2).map((r) => r.method)).toEqual([
+      "session/close",
+      "session/delete",
+    ]);
+  });
+
+  it("refuses to send once closed, and closing twice is fine", async () => {
+    const { open } = run(({ signal }) => until(signal));
+    const session = await open();
+    const turn = session.send("Hi");
+    await session.close();
+    await session.close();
+    expect((await turn.result).stopReason).toBe("cancelled");
+    expect(await code(session.send("Hi").result)).toBe("closed");
+  });
+});
+
+describe("the agents", () => {
+  it("run one process for many sessions", async () => {
+    const { agent, open } = run(() => "ok");
+    await Promise.all([open(), open(), open()]);
+    expect(agent.requests.filter((r) => r.method === "initialize")).toHaveLength(1);
+  });
+
+  it("close idle sessions past the limit, which open again when used", async () => {
+    const { agent, agents, open } = run(({ prompt }) => prompt);
+    const [a, b] = [await open(), await open()];
+    await a.send("a").result;
+    await b.send("b").result;
+    const reasons: unknown[] = [];
+    a.on((e) => e.type === "closed" && reasons.push(e.reason));
+    agents.setLimits({ sessions: 1, quietMs: 0 });
+    await vi.waitFor(() => expect(reasons).toEqual(["idle"]));
+    agents.setLimits({ sessions: 8 });
+    expect((await a.send("again").result).text).toBe("again");
+    expect(agent.requests.filter((r) => r.method === "session/resume")).toHaveLength(1);
+  });
+
+  it("read an agent's choices and leave no session behind", async () => {
+    const { agent, agents } = run(() => "ok", {
+      configOptions: [
+        {
+          id: "mode",
+          name: "Mode",
+          category: "mode",
+          type: "select",
+          currentValue: "ask",
+          options: [{ value: "ask", name: "Ask" }],
+        },
+      ],
+    });
+    expect((await agents.choices("scripted", { cwd }))[0]).toMatchObject({ current: "ask" });
+    expect(agent.requests.at(-1)?.method).toBe("session/delete");
+  });
+
+  it("start one again when it asks, and refuse one that fails its check", async () => {
+    let asked = 0;
+    const { agent, open } = run(() => "ok", {
+      definition: { ready: () => Promise.resolve(++asked === 1 ? "again" : undefined) },
+    });
+    await open();
+    expect(agent.requests.filter((r) => r.method === "initialize")).toHaveLength(2);
+    const bad = run(() => "ok", {
+      definition: { ready: () => Promise.reject(new Error("not trusted")) },
+    });
+    await expect(bad.open()).rejects.toThrow("not trusted");
+  });
+
+  it("stop with a reason, which its turns give", async () => {
+    const { agents, open } = run(({ signal }) => until(signal));
+    const turn = (await open()).send("Hi");
+    await new Promise((r) => setTimeout(r, 10));
+    await agents.stop("scripted", { reason: "A call got past the guard." });
+    await expect(turn.result).rejects.toThrow("A call got past the guard.");
+  });
+
+  it("end everything when closed, even a session still opening", async () => {
+    const { agents, open } = run(({ signal }) => until(signal));
+    const turn = (await open()).send("Hi");
+    await new Promise((r) => setTimeout(r, 10));
+    const opening = code(open());
+    await agents.close();
+    expect(await code(turn.result)).toBe("closed");
+    expect(await opening).toBe("closed");
+    expect(await code(open())).toBe("closed");
+  });
+});

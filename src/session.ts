@@ -1,0 +1,553 @@
+import path from "node:path";
+import type {
+  ContentBlock,
+  McpServer as AcpMcpServer,
+  RequestPermissionRequest,
+  RequestPermissionResponse,
+} from "@agentclientprotocol/sdk";
+import { choiceFor, choicesOf, modelsPending, ordered, picked } from "./choices.ts";
+import type { Connection } from "./connection.ts";
+import { AgentError, agentError, sessionGone } from "./errors.ts";
+import { eventOf, mergeCall, toolOf, usageOf } from "./read.ts";
+import type { Team } from "./team.ts";
+import { TurnControl, type Turn } from "./turn.ts";
+import type {
+  AgentDefinition,
+  Choice,
+  McpServer,
+  PermissionHandler,
+  Picks,
+  Prompt,
+  Raw,
+  SavedSession,
+  SessionEvent,
+  SessionOptions,
+  SessionSetup,
+} from "./types.ts";
+
+/** What a session needs of the `Agents` it belongs to. @internal */
+export type SessionHost = {
+  connection(agent: string): Promise<Connection>;
+  /** Its count of open sessions, or when this one was last used, changed. */
+  changed(session: Session): void;
+  forget(session: Session): void;
+};
+
+/**
+ * How long a cancelled turn may take to end. Claude Code's adapter gives its own run 30 s
+ * before it forces it, so less would give up on a turn that was about to end.
+ */
+const CANCEL_MS = 45_000;
+/** How long to wait for a list of models that comes after its session has opened. */
+const LATE_MODELS_MS = 8_000;
+
+const CANCELLED: RequestPermissionResponse = { outcome: { outcome: "cancelled" } };
+
+/** One conversation with one agent. */
+export class Session {
+  /** The agent it runs on, by ID. */
+  readonly agent: string;
+  readonly cwd: string;
+
+  readonly #host: SessionHost;
+  readonly #definition: AgentDefinition;
+  readonly #options: SessionOptions;
+  readonly #permission: PermissionHandler | undefined;
+  readonly #teammate: string | null;
+  readonly #listeners = new Set<(event: SessionEvent) => void>();
+  /** Every tool call still of interest, as the agent's messages about it add up. */
+  readonly #calls = new Map<string, Raw>();
+  /** What the app chose, set again whenever the session reopens. */
+  #picks: Picks;
+  #id: string | null;
+  #conn: Connection | null = null;
+  #opening: Promise<void> | null = null;
+  #choices: readonly Choice[] = [];
+  #turn: TurnControl | null = null;
+  #replaying = false;
+  #closed = false;
+  /** @internal */
+  team: Team | null = null;
+  /** Whether a message was ever sent in it: only then does its agent have it to resume. @internal */
+  used: boolean;
+  /** @internal */
+  lastUsed = Date.now();
+
+  /** @internal */
+  constructor(
+    host: SessionHost,
+    definition: AgentDefinition,
+    options: SessionOptions & { cwd: string },
+    more: { id: string | null; permission: PermissionHandler | undefined; teammate: string | null },
+  ) {
+    this.#host = host;
+    this.#definition = definition;
+    this.#options = options;
+    this.#permission = more.permission;
+    this.#teammate = more.teammate;
+    this.#id = more.id;
+    this.used = more.id !== null;
+    this.agent = definition.id;
+    this.cwd = options.cwd;
+    this.#picks = { model: options.model, effort: options.effort, mode: options.mode };
+  }
+
+  /** The agent's own ID for it. */
+  get id(): string {
+    return this.#id ?? "";
+  }
+
+  /** What to store to continue it later, with `open({ resume })`. */
+  get saved(): SavedSession {
+    const team = this.team?.saved();
+    return { agent: this.agent, id: this.id, cwd: this.cwd, ...(team ? { team } : {}) };
+  }
+
+  /** The models, modes, efforts and other settings its agent offers now. */
+  get choices(): readonly Choice[] {
+    return this.#choices;
+  }
+
+  /** Whether a turn is running. */
+  get running(): boolean {
+    return this.#turn !== null;
+  }
+
+  /** Whether it is open in its agent now. One that isn't reopens with its next message. @internal */
+  get live(): boolean {
+    return this.#conn !== null;
+  }
+
+  /** Whether its agent can open it again once closed. @internal */
+  get resumable(): boolean {
+    const c = this.#conn?.capabilities;
+    return this.used && (!!c?.loadSession || !!c?.sessionCapabilities?.resume);
+  }
+
+  /** Hear every event, between turns too. Returns a function that stops it. */
+  on(listener: (event: SessionEvent) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  /** Send the agent a message. One turn runs at a time; after a cancel, this waits for the last. */
+  send(prompt: Prompt, options: { signal?: AbortSignal } = {}): Turn {
+    const control = new TurnControl(options.signal);
+    const before = this.#turn;
+    if (this.#closed) control.fail(this.#closedError());
+    else if (before && !before.cancelled)
+      control.fail(
+        new AgentError("busy", "A turn is running in this session: wait for it, or cancel it."),
+      );
+    else {
+      this.#turn = control;
+      const blocks: ContentBlock[] =
+        typeof prompt === "string" ? [{ type: "text", text: prompt }] : [...prompt];
+      void this.#run(control, blocks, before?.settled);
+    }
+    return control.turn;
+  }
+
+  /** Change its model, effort, mode or another of its choices, now and whenever it reopens. */
+  async set(picks: Picks): Promise<void> {
+    if (this.#closed) throw this.#closedError();
+    if (this.#conn) await this.#apply(this.#conn, picks);
+    this.#picks = { ...this.#picks, ...picks };
+  }
+
+  /**
+   * End it, its turn and its team with it. It can be resumed from `saved`, unless `delete`
+   * removes it from its agent's own history too, where the agent can.
+   */
+  async close(options: { delete?: boolean } = {}): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    const turn = this.#turn;
+    turn?.cancel();
+    await this.team?.close();
+    await this.#opening?.catch(() => undefined);
+    await turn?.settled;
+    const conn = this.#conn;
+    if (conn) {
+      await this.#leave(conn, options.delete === true);
+      this.emit({ type: "closed", reason: "app" });
+    }
+    this.#host.forget(this);
+  }
+
+  // ── For the library ─────────────────────────────────────────────────────────
+
+  /** @internal */
+  emit(event: SessionEvent): void {
+    this.#turn?.push(event);
+    for (const listener of this.#listeners)
+      try {
+        listener(event);
+      } catch (e) {
+        // The listener's own mistake: reported as any uncaught error, without losing the event for others.
+        queueMicrotask(() => {
+          throw e;
+        });
+      }
+  }
+
+  /** Open it in its agent, unless it is: true when this opened it. @internal */
+  async open(): Promise<boolean> {
+    if (this.#conn) return false;
+    this.#opening ??= this.#open().finally(() => {
+      this.#opening = null;
+    });
+    await this.#opening;
+    return true;
+  }
+
+  /** Close it for being idle: its next message opens it again. @internal */
+  async rest(): Promise<void> {
+    const conn = this.#conn;
+    if (!conn || this.#turn || this.#opening) return;
+    await this.#leave(conn, false);
+    this.emit({ type: "closed", reason: "idle" });
+  }
+
+  /** Its agent's process ended. Its running turn fails by the request it was waiting on. @internal */
+  agentEnded(conn: Connection): void {
+    if (this.#conn !== conn) return;
+    this.#conn = null;
+    this.emit({ type: "closed", reason: "stopped" });
+  }
+
+  // ── Inside ──────────────────────────────────────────────────────────────────
+
+  #closedError(): AgentError {
+    return new AgentError("closed", "This session is closed.");
+  }
+
+  async #leave(conn: Connection, remove: boolean): Promise<void> {
+    const sessionId = this.id;
+    this.#conn = null;
+    conn.release(sessionId);
+    await conn.ask("session/close", { sessionId }).catch(() => undefined);
+    if (remove && conn.capabilities.sessionCapabilities?.delete)
+      await conn.ask("session/delete", { sessionId }).catch(() => undefined);
+  }
+
+  async #open(): Promise<void> {
+    const conn = await this.#host.connection(this.agent);
+    const resume = this.#id;
+    const setup: SessionSetup = { ...this.#options, cwd: this.cwd, resumed: resume !== null };
+    const params = this.#params(conn, setup);
+    const sink = {
+      update: (u: Raw) => {
+        this.#update(conn, u);
+      },
+      permission: (p: RequestPermissionRequest) => this.#asked(p),
+    };
+    let opened: { sessionId?: string; configOptions?: unknown } | null;
+    if (resume === null) {
+      opened = (await conn.ask("session/new", params)) as { sessionId: string };
+      this.#id = opened.sessionId ?? "";
+    } else opened = await this.#resume(conn, resume, params, sink);
+    const id = this.id;
+    this.#conn = conn;
+    try {
+      const early = conn.claim(id, sink);
+      if (opened?.configOptions) this.#choices = choicesOf(opened.configOptions, conn.models);
+      // What it said of itself since is newer than what opening it answered.
+      for (const update of early) this.#update(conn, update);
+      await this.#definition.opened?.(id, setup);
+      await this.#setUp(conn);
+      if (this.#closed) throw this.#closedError();
+    } catch (e) {
+      if (!conn.ended) await this.#leave(conn, resume === null);
+      this.#conn = null;
+      if (resume === null) this.#id = null;
+      throw agentError(e);
+    }
+    this.lastUsed = Date.now();
+    this.#host.changed(this);
+    this.emit({ type: "opened", resumed: resume !== null });
+  }
+
+  async #resume(
+    conn: Connection,
+    sessionId: string,
+    params: Raw,
+    sink: Parameters<Connection["claim"]>[1],
+  ): Promise<{ configOptions?: unknown } | null> {
+    // `resume` opens it as it was; `load` also says its whole history again, which is left out.
+    const can = conn.capabilities;
+    const method = can.sessionCapabilities?.resume
+      ? "session/resume"
+      : can.loadSession
+        ? "session/load"
+        : null;
+    if (!method)
+      throw new AgentError(
+        "resume-failed",
+        `${this.#definition.name} can't continue an earlier session.`,
+      );
+    conn.claim(sessionId, sink);
+    this.#replaying = method === "session/load";
+    try {
+      return (await conn.ask(method, { ...params, sessionId })) as { configOptions?: unknown };
+    } catch (e) {
+      conn.release(sessionId);
+      throw agentError(e, "resume-failed");
+    } finally {
+      this.#replaying = false;
+    }
+  }
+
+  /** The request that opens it, refused here when its agent can't do what it asks. */
+  #params(conn: Connection, setup: SessionSetup): Raw {
+    const { name, supports, session } = this.#definition;
+    const can = conn.capabilities.sessionCapabilities;
+    const cant = (what: string): AgentError =>
+      new AgentError("unsupported", `${name} can't ${what}.`);
+    if (setup.tools === "none" && !supports?.noTools) throw cant("promise to run with no tools");
+    if (setup.personalSettings === false && !supports?.noPersonalSettings)
+      throw cant("leave out the person's own settings");
+    const servers = [...(setup.mcpServers ?? []), ...(this.team ? [this.team.server] : [])];
+    if (servers.some((s) => "url" in s) && !conn.capabilities.mcpCapabilities?.http)
+      throw cant(this.team ? "have a team: it can't reach tools by URL" : "reach tools by URL");
+    if (setup.directories?.length && !can?.additionalDirectories)
+      throw cant("work in more than one folder");
+
+    const given = setup.instructions;
+    const replace = typeof given === "object";
+    if (given !== undefined && !can?.systemPrompt) throw cant("take instructions of the app's");
+    if (replace && !can?.systemPrompt?.mode?.override)
+      throw cant("have its own instructions replaced");
+    // A team is told of here where it can be, beside the tools' own descriptions.
+    const words = [replace ? given.replace : given, can?.systemPrompt ? this.team?.about : null];
+    const text = words.filter(Boolean).join("\n\n");
+
+    const own = session?.(setup) ?? {};
+    return {
+      cwd: this.cwd,
+      mcpServers: servers.map(acpServer),
+      ...(setup.directories?.length ? { additionalDirectories: [...setup.directories] } : {}),
+      ...(text
+        ? {
+            systemPrompt: {
+              mode: replace ? "override" : "append",
+              content: [{ type: "text", text }],
+            },
+          }
+        : {}),
+      ...own.params,
+      ...(own.meta ? { _meta: own.meta } : {}),
+    };
+  }
+
+  /** Its choices as it starts: off a model its agent no longer runs, then what the app picked. */
+  async #setUp(conn: Connection): Promise<void> {
+    const picks = ordered(this.#picks);
+    if (picks.length > 0 && this.#definition.lateModels && modelsPending(this.#choices))
+      await this.#models();
+    const model = choiceFor(this.#choices, "model");
+    const first = model?.values[0]?.value;
+    if (model && first && conn.models?.length && !conn.models.includes(model.current))
+      await this.#choose(conn, model, first);
+    await this.#apply(conn, this.#picks);
+  }
+
+  async #models(): Promise<void> {
+    await new Promise<void>((resolve) => {
+      const off = this.on(() => {
+        if (!modelsPending(this.#choices)) done();
+      });
+      const timer = setTimeout(() => {
+        done();
+      }, LATE_MODELS_MS);
+      const done = (): void => {
+        off();
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+  }
+
+  /** Wait for a list of models that comes late, where the agent's does. @internal */
+  async allChoices(): Promise<readonly Choice[]> {
+    if (this.#definition.lateModels && modelsPending(this.#choices)) await this.#models();
+    return this.#choices;
+  }
+
+  async #apply(conn: Connection, picks: Picks): Promise<void> {
+    for (const [name, value] of ordered(picks)) {
+      const choice = picked(this.#choices, name, value, this.#definition.name);
+      if (choice.current !== value) await this.#choose(conn, choice, value);
+    }
+  }
+
+  async #choose(conn: Connection, choice: Choice, value: string): Promise<void> {
+    const toggle = choice.raw.type === "boolean";
+    const res = (await conn
+      .ask("session/set_config_option", {
+        sessionId: this.id,
+        configId: choice.id,
+        ...(toggle ? { type: "boolean", value: value === "true" } : { value }),
+      })
+      .catch((e: unknown) => {
+        throw agentError(e);
+      })) as { configOptions?: unknown } | null;
+    if (res?.configOptions) this.#chose(conn, res.configOptions);
+  }
+
+  #chose(conn: Connection, options: unknown, raw?: Raw): void {
+    this.#choices = choicesOf(options, conn.models);
+    this.emit({ type: "choices", choices: this.#choices, ...(raw ? { raw } : {}) });
+  }
+
+  #update(conn: Connection, u: Raw): void {
+    if (u.sessionUpdate === "config_option_update") {
+      this.#chose(conn, u.configOptions, u);
+      return;
+    }
+    // Its history, said again as it loads: only how full its context is still holds.
+    if (this.#replaying && u.sessionUpdate !== "usage_update") return;
+    const own = this.#definition.read?.(u);
+    if (own === null) return;
+    if (own) this.emit(own);
+    else if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
+      const id = String(u.toolCallId);
+      const call = mergeCall(this.#calls.get(id), u);
+      this.#calls.set(id, call);
+      this.emit({ type: "tool", tool: toolOf(call), raw: u });
+    } else this.emit(eventOf(u));
+  }
+
+  async #asked(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+    const turn = this.#turn;
+    if (!turn || turn.cancelled || turn.over) return CANCELLED;
+    const raw = params as unknown as Raw;
+    const id = params.toolCall.toolCallId;
+    // The question often names only the call: what it is came with the call itself.
+    const call = mergeCall(this.#calls.get(id), params.toolCall);
+    const select = (optionId: string | undefined): RequestPermissionResponse =>
+      optionId === undefined ? CANCELLED : { outcome: { outcome: "selected", optionId } };
+    const first = (kind: string): string | undefined =>
+      params.options.find((o) => o.kind === kind)?.optionId;
+    const reject = (): RequestPermissionResponse =>
+      select(first("reject_once") ?? first("reject_always"));
+
+    // Asking a teammate is this library's own doing, by a server only this session was told of.
+    const server = this.#definition.serverOf?.(mergeCall(call, { _meta: raw._meta }));
+    if (this.team && server === this.team.server.name) return select(first("allow_once"));
+    if (!this.#permission) return reject();
+
+    const over = new Promise<"cancel">((resolve) => {
+      turn.signal.addEventListener("abort", () => resolve("cancel"), { once: true });
+    });
+    const answer = await Promise.race([
+      over,
+      Promise.resolve()
+        .then(() =>
+          this.#permission?.({
+            session: this,
+            teammate: this.#teammate,
+            tool: toolOf(call),
+            options: params.options.map((o) => ({ id: o.optionId, name: o.name, kind: o.kind })),
+            signal: turn.signal,
+            raw,
+          }),
+        )
+        .catch((e: unknown) => {
+          const why = e instanceof Error ? e.message : String(e);
+          this.emit({
+            type: "notice",
+            message: `The permission question failed, so the answer was no: ${why}`,
+          });
+          return "reject" as const;
+        }),
+    ]);
+    if (answer === "cancel" || turn.signal.aborted) return CANCELLED;
+    if (answer === "allow") return first("allow_once") ? select(first("allow_once")) : reject();
+    if (typeof answer === "object")
+      return params.options.some((o) => o.optionId === answer.option)
+        ? select(answer.option)
+        : reject();
+    return reject();
+  }
+
+  async #run(control: TurnControl, prompt: ContentBlock[], before?: Promise<void>): Promise<void> {
+    // Over or cancelled: an agent waiting on a teammate couldn't stop until that one did.
+    control.signal.addEventListener("abort", () => this.team?.leadEnded(), { once: true });
+    try {
+      await before;
+      for (const [id, call] of this.#calls)
+        if (call.status === "completed" || call.status === "failed") this.#calls.delete(id);
+      let fresh = !control.cancelled && (await this.open());
+      for (;;) {
+        if (control.cancelled) {
+          control.end("cancelled");
+          return;
+        }
+        try {
+          const response = await this.#prompt(control, prompt);
+          const { stopReason } = response;
+          const why = typeof stopReason === "string" ? stopReason : "end_turn";
+          control.end(control.isCancelled() ? "cancelled" : why, usageOf(response));
+          return;
+        } catch (e) {
+          // Its agent lost it while it sat unused, without saying so: opened again, once.
+          if (fresh || control.isCancelled() || !sessionGone(e)) throw e;
+          this.#conn?.release(this.id);
+          this.#conn = null;
+          fresh = await this.open();
+        }
+      }
+    } catch (e) {
+      const error = agentError(e);
+      if (control.cancelled && error.code === "failed") control.end("cancelled");
+      else control.fail(error);
+    } finally {
+      if (this.#turn === control) this.#turn = null;
+      this.lastUsed = Date.now();
+      this.#host.changed(this);
+    }
+  }
+
+  async #prompt(control: TurnControl, prompt: ContentBlock[]): Promise<Raw> {
+    const conn = this.#conn;
+    if (!conn) throw new AgentError("stopped", `${this.#definition.name} stopped.`);
+    const sessionId = this.id;
+    this.used = true;
+    let timer: NodeJS.Timeout | undefined;
+    const givenUp = new Promise<never>((_resolve, reject) => {
+      control.onCancel = () => {
+        conn.tell("session/cancel", { sessionId });
+        timer = setTimeout(() => {
+          // Left for good: nothing it still does can reach the next turn.
+          void this.#leave(conn, false);
+          reject(new AgentError("stopped", `${this.#definition.name} didn't stop when asked to.`));
+        }, CANCEL_MS);
+      };
+    });
+    try {
+      return (await Promise.race([
+        conn.ask("session/prompt", { sessionId, prompt }),
+        givenUp,
+      ])) as Raw;
+    } finally {
+      control.onCancel = null;
+      clearTimeout(timer);
+    }
+  }
+}
+
+function acpServer(s: McpServer): AcpMcpServer {
+  const pairs = (record: Record<string, string> = {}): { name: string; value: string }[] =>
+    Object.entries(record).map(([name, value]) => ({ name, value }));
+  return "url" in s
+    ? { type: "http", name: s.name, url: s.url, headers: pairs(s.headers) }
+    : { name: s.name, command: s.command, args: [...(s.args ?? [])], env: pairs(s.env) };
+}
+
+/** @internal */
+export function absolute(cwd: string): string {
+  if (!path.isAbsolute(cwd))
+    throw new AgentError("unsupported", `"${cwd}" isn't an absolute path: an agent needs one.`);
+  return cwd;
+}
