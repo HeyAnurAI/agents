@@ -195,6 +195,20 @@ await serve({
 });
 ```
 
+### An agent that only reads
+
+To have files read without letting the agent do anything else, or look anywhere else:
+
+```ts
+const reader = await agents.open({ agent: "claude-code", cwd: "/folder/to/read", tools: "read" });
+```
+
+It can read and search files in `cwd` and `directories`. It can't write, run commands or use the web,
+and anything more it asks for is refused without asking your `permission` function. The servers in
+`mcpServers` still work, and still ask. Of the built-in agents, only Claude Code can promise this: its
+own restricted mode keeps it to the folder. That is not a sandbox of the operating system's, so for
+files you must not leak, give it a folder of copies.
+
 ## Agents working together
 
 **Your code decides.** Sessions are ordinary objects, so a review loop is ordinary code.

@@ -156,6 +156,22 @@ export function claudeCode(options: AdapterOptions = {}): AgentDefinition<"claud
       // With `strictMcpConfig`, only the MCP servers given to the session: none of the
       // person's own, and no connectors.
       noTools: { claudeCode: { options: { tools: [], strictMcpConfig: true } } },
+      readOnly: {
+        meta: {
+          claudeCode: {
+            options: {
+              tools: ["Read", "Glob", "Grep"],
+              strictMcpConfig: true,
+              // Its own confinement of the file tools to the session's folders: a list of tools
+              // alone reads anywhere, without asking. It won't start where bypassing is allowed.
+              extraArgs: { restricted: null },
+              allowDangerouslySkipPermissions: false,
+            },
+          },
+        },
+        // Its auto mode would settle by itself what is asked.
+        mode: "default",
+      },
       noPersonalSettings: {
         claudeCode: { options: { settingSources: [], strictMcpConfig: true } },
       },
