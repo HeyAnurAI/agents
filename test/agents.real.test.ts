@@ -85,6 +85,27 @@ describe.each(IDS)("%s", (agent) => {
     await session.close({ delete: true });
   });
 
+  it.runIf(here.get(agent))("answers as JSON of a shape", async () => {
+    const session = await agents.open({ agent, cwd: folder(), ...cheap });
+    const { json } = await session.send(
+      "Dana said a $15 late fee will be credited by January 3. She gave no reference.",
+      {
+        json: {
+          type: "object",
+          properties: {
+            amount: { type: "number" },
+            by: { type: "string", description: "MM-DD" },
+            reference: { type: ["string", "null"] },
+          },
+          required: ["amount", "by", "reference"],
+          additionalProperties: false,
+        },
+      },
+    ).result;
+    expect(json).toEqual({ amount: 15, by: "01-03", reference: null });
+    await session.close({ delete: true });
+  });
+
   it.runIf(here.get(agent))("asks its team", async () => {
     asked.length = 0;
     const session = await agents.open({

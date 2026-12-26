@@ -10,6 +10,11 @@ export type TurnResult = {
   stopReason: string;
   /** The tokens the turn took, when the agent says. */
   usage: Usage | null;
+  /**
+   * The answer, checked against the `json` schema given to `send`. Null without one, or when the
+   * turn ended before its answer, as `stopReason` says.
+   */
+  json: unknown;
 };
 
 /**
@@ -120,6 +125,17 @@ export class TurnControl {
     resolve(undefined);
   }
 
+  /** The agent's last message so far. */
+  get last(): string {
+    return this.#last;
+  }
+
+  /** What it says next is a message of its own. */
+  startAnother(): void {
+    this.#broken = true;
+    this.#last = "";
+  }
+
   push(event: SessionEvent): void {
     if (this.over) return;
     if (event.type === "text") {
@@ -142,11 +158,11 @@ export class TurnControl {
     this.onCancel?.();
   }
 
-  end(stopReason: string, usage: Usage | null = null): void {
+  end(stopReason: string, usage: Usage | null = null, json: unknown = null): void {
     if (this.over) return;
     this.over = true;
     this.#ending.abort();
-    this.#resolve({ text: this.#last, allText: this.#all, stopReason, usage });
+    this.#resolve({ text: this.#last, allText: this.#all, stopReason, usage, json });
     this.#wake();
   }
 

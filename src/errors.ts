@@ -8,6 +8,8 @@ export type AgentErrorCode =
   | "sign-in-required"
   /** The person's plan is used up; `resetsAt` says until when, if the agent did. */
   | "usage-limit"
+  /** Asked for JSON of a shape, the agent twice answered something else. */
+  | "invalid-answer"
   /** The session to continue couldn't be opened. Nothing was sent. */
   | "resume-failed"
   /** The agent can't do what was asked of it, such as running with no tools. */

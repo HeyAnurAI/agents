@@ -8,7 +8,8 @@ import type {
 import { choiceFor, choicesOf, keepModels, modelsPending, ordered, picked } from "./choices.ts";
 import type { Connection } from "./connection.ts";
 import { AgentError, agentError, sessionGone } from "./errors.ts";
-import { eventOf, merge, mergeCall, toolOf, usageOf } from "./read.ts";
+import { addUsage, eventOf, merge, mergeCall, toolOf, usageOf } from "./read.ts";
+import { shapeOf, type Shape } from "./json.ts";
 import type { Team } from "./team.ts";
 import { TurnControl, type Turn } from "./turn.ts";
 import type {
@@ -23,6 +24,7 @@ import type {
   SessionEvent,
   SessionOptions,
   SessionSetup,
+  Usage,
 } from "./types.ts";
 
 /** What a session needs of the `Agents` it belongs to. @internal */
@@ -155,8 +157,12 @@ export class Session {
     return () => this.#listeners.delete(listener);
   }
 
-  /** Send the agent a message. One turn runs at a time; after a cancel, this waits for the last. */
-  send(prompt: Prompt, options: { signal?: AbortSignal } = {}): Turn {
+  /**
+   * Send the agent a message. One turn runs at a time; after a cancel, this waits for the last.
+   * With `json`, a JSON Schema, its answer is checked against it and given as `result.json`. An
+   * answer that doesn't match is sent back once, to be put right.
+   */
+  send(prompt: Prompt, options: { signal?: AbortSignal; json?: Raw } = {}): Turn {
     const control = new TurnControl(options.signal);
     const before = this.#turn;
     if (this.#closed) control.fail(this.#closedError());
@@ -165,10 +171,18 @@ export class Session {
         new AgentError("busy", "A turn is running in this session: wait for it, or cancel it."),
       );
     else {
+      let shape: Shape | null;
+      try {
+        shape = options.json ? shapeOf(options.json) : null;
+      } catch (e) {
+        control.fail(agentError(e));
+        return control.turn;
+      }
       this.#turn = control;
       const blocks: ContentBlock[] =
         typeof prompt === "string" ? [{ type: "text", text: prompt }] : [...prompt];
-      void this.#run(control, blocks, before?.settled);
+      if (shape) blocks.push({ type: "text", text: shape.ask });
+      void this.#run(control, blocks, shape, before?.settled);
     }
     return control.turn;
   }
@@ -582,7 +596,12 @@ export class Session {
     return reject();
   }
 
-  async #run(control: TurnControl, prompt: ContentBlock[], before?: Promise<void>): Promise<void> {
+  async #run(
+    control: TurnControl,
+    prompt: ContentBlock[],
+    shape: Shape | null,
+    before?: Promise<void>,
+  ): Promise<void> {
     // Over or cancelled: an agent waiting on a teammate couldn't stop until that one did.
     control.signal.addEventListener(
       "abort",
@@ -598,6 +617,8 @@ export class Session {
       for (const [id, call] of this.#calls)
         if (call.status === "completed" || call.status === "failed") this.#calls.delete(id);
       // Its session may take long to open: a cancel doesn't wait for it.
+      let usage: Usage | null = null;
+      let corrected = false;
       let fresh = !control.cancelled && (await control.unlessCancelled(this.open())) === true;
       for (;;) {
         if (control.cancelled) {
@@ -608,8 +629,30 @@ export class Session {
           const response = await this.#prompt(control, prompt);
           const { stopReason } = response;
           const why = typeof stopReason === "string" ? stopReason : "end_turn";
-          control.end(control.isCancelled() ? "cancelled" : why, usageOf(response));
-          return;
+          usage = addUsage(usage, usageOf(response));
+          if (control.isCancelled() || !shape || why !== "end_turn") {
+            control.end(control.isCancelled() ? "cancelled" : why, usage);
+            return;
+          }
+          const answer = shape.read(control.last);
+          if ("value" in answer) {
+            control.end(why, usage, answer.value);
+            return;
+          }
+          if (corrected)
+            throw new AgentError(
+              "invalid-answer",
+              `${this.#definition.name} didn't answer in the shape asked for. ${answer.wrong}`,
+            );
+          corrected = true;
+          fresh = true;
+          control.startAnother();
+          prompt = [
+            {
+              type: "text",
+              text: `That answer doesn't match the JSON Schema:\n${answer.wrong}\n\n${shape.ask}`,
+            },
+          ];
         } catch (e) {
           // Its agent lost it while it sat unused, without saying so: opened again, once.
           if (fresh || control.isCancelled() || !sessionGone(e)) throw e;

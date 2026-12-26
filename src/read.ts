@@ -98,3 +98,13 @@ export function usageOf(response: unknown): Usage | null {
     cacheWrite: n("cachedWriteTokens"),
   };
 }
+
+export const addUsage = (a: Usage | null, b: Usage | null): Usage | null =>
+  a && b
+    ? {
+        input: a.input + b.input,
+        output: a.output + b.output,
+        cacheRead: a.cacheRead + b.cacheRead,
+        cacheWrite: a.cacheWrite + b.cacheWrite,
+      }
+    : (a ?? b);
