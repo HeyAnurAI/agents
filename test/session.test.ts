@@ -340,6 +340,22 @@ describe("a session", () => {
     await expect(session.set({ effort: "high" })).rejects.toMatchObject({ code: "unsupported" });
   });
 
+  it("opens anew when it was never used, and drops a pick no longer offered", async () => {
+    const config = [model(["a", "b"])];
+    const { agent, open } = run(() => "ok", { configOptions: config });
+    const session = await open();
+    await session.set({ model: "b" });
+    const notices: string[] = [];
+    session.on((e) => e.type === "notice" && notices.push(e.message));
+    const closed = new Promise<void>((r) => session.on((e) => e.type === "closed" && r()));
+    agent.crash();
+    await closed;
+    config[0] = model(["a", "c"]);
+    expect((await session.send("x").result).text).toBe("ok");
+    expect(agent.requests.filter((r) => r.method === "session/new")).toHaveLength(2);
+    expect(notices[0]).toContain('no model "b"');
+  });
+
   it("moves off a model its agent no longer runs, and doesn't offer it", async () => {
     const { open } = run(() => "ok", {
       configOptions: [model(["old", "new"])],
@@ -436,7 +452,7 @@ describe("the agents", () => {
       ],
     });
     expect((await agents.choices("scripted", { cwd }))[0]).toMatchObject({ current: "ask" });
-    expect(agent.requests.at(-1)?.method).toBe("session/delete");
+    await vi.waitFor(() => expect(agent.requests.at(-1)?.method).toBe("session/delete"));
   });
 
   it("start one again when it asks, and refuse one that fails its check", async () => {

@@ -98,7 +98,7 @@ export class LoopbackMcp {
     }
     let m: Rpc | null;
     try {
-      m = JSON.parse(Buffer.concat(parts).toString("utf8")) as Rpc;
+      m = JSON.parse(Buffer.concat(parts).toString("utf8")) as Rpc | null;
     } catch {
       refuse(400);
       return;

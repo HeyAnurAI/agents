@@ -191,6 +191,14 @@ export class Session {
       }
   }
 
+  /** The picks its agent offers, one at a time: others are left as they are. @internal */
+  async tryPicks(picks: Picks): Promise<void> {
+    for (const [name, value] of ordered(picks))
+      await this.set({ [name]: value }).catch((e: unknown) => {
+        if (agentError(e).code !== "unsupported") throw e;
+      });
+  }
+
   /** Open it in its agent, unless it is: true when this opened it. @internal */
   async open(): Promise<boolean> {
     if (this.#conn) return false;
@@ -233,7 +241,9 @@ export class Session {
 
   async #open(): Promise<void> {
     const conn = await this.#host.connection(this.agent);
-    const resume = this.#id;
+    // One never sent a message isn't kept by its agent: it opens anew.
+    const resume = this.used ? this.#id : null;
+    const before = this.#id !== null;
     const setup: SessionSetup = { ...this.#options, cwd: this.cwd, resumed: resume !== null };
     const params = this.#params(conn, setup);
     const sink = {
@@ -255,7 +265,7 @@ export class Session {
       // What it said of itself since is newer than what opening it answered.
       for (const update of early) this.#update(conn, update);
       await this.#definition.opened?.(id, setup);
-      await this.#setUp(conn);
+      await this.#setUp(conn, before);
       if (this.#closed) throw this.#closedError();
     } catch (e) {
       if (!conn.ended) await this.#leave(conn, resume === null);
@@ -341,7 +351,7 @@ export class Session {
   }
 
   /** Its choices as it starts: off a model its agent no longer runs, then what the app picked. */
-  async #setUp(conn: Connection): Promise<void> {
+  async #setUp(conn: Connection, before: boolean): Promise<void> {
     const picks = ordered(this.#picks);
     if (picks.length > 0 && this.#definition.lateModels && modelsPending(this.#choices))
       await this.#models();
@@ -349,7 +359,14 @@ export class Session {
     const first = model?.values[0]?.value;
     if (model && first && conn.models?.length && !conn.models.includes(model.current))
       await this.#choose(conn, model, first);
-    await this.#apply(conn, this.#picks);
+    if (!before) await this.#apply(conn, this.#picks);
+    // Opened before: a pick its agent has since dropped mustn't leave the session shut.
+    else
+      for (const [name, value] of picks)
+        await this.#apply(conn, { [name]: value }).catch((e: unknown) => {
+          if (agentError(e).code !== "unsupported") throw e;
+          this.emit({ type: "notice", message: agentError(e).message });
+        });
   }
 
   async #models(): Promise<void> {
@@ -376,12 +393,21 @@ export class Session {
 
   async #apply(conn: Connection, picks: Picks): Promise<void> {
     for (const [name, value] of ordered(picks)) {
+      // One it doesn't list may still be known to it: it is asked, and what it did is checked.
+      if (!choiceFor(this.#choices, name))
+        await this.#choose(conn, { id: name, raw: {} }, value).catch((e: unknown) => {
+          if (agentError(e).code !== "failed") throw e;
+        });
       const choice = picked(this.#choices, name, value, this.#definition.name);
       if (choice.current !== value) await this.#choose(conn, choice, value);
     }
   }
 
-  async #choose(conn: Connection, choice: Choice, value: string): Promise<void> {
+  async #choose(
+    conn: Connection,
+    choice: Pick<Choice, "id" | "raw">,
+    value: string,
+  ): Promise<void> {
     const toggle = choice.raw.type === "boolean";
     const res = (await conn
       .ask("session/set_config_option", {
@@ -513,7 +539,10 @@ export class Session {
     const conn = this.#conn;
     if (!conn) throw new AgentError("stopped", `${this.#definition.name} stopped.`);
     const sessionId = this.id;
-    this.used = true;
+    if (!this.used) {
+      this.used = true;
+      this.#host.changed(this);
+    }
     let timer: NodeJS.Timeout | undefined;
     const givenUp = new Promise<never>((_resolve, reject) => {
       control.onCancel = () => {

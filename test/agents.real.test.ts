@@ -53,7 +53,6 @@ describe.each(IDS)("%s", (agent) => {
     const turn = session.send("Read note.txt here. Reply with only the code word in it.");
     for await (const e of turn) events.push(e);
     const { text } = await turn.result;
-    console.log(agent, text, usage, [...new Set(events.map((e) => e.type))]);
     expect(text.toLowerCase()).toContain("marmalade");
     expect(events.some((e) => e.type === "tool" && e.tool.status === "completed")).toBe(true);
     const saved = session.saved;

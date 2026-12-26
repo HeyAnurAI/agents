@@ -62,7 +62,7 @@ export const choiceFor = (choices: readonly Choice[], name: string): Choice | un
 /** A model menu of one at most: an agent with `lateModels` hasn't listed them yet. */
 export const modelsPending = (choices: readonly Choice[]): boolean => {
   const model = choiceFor(choices, "model");
-  return !model || model.values.length <= 1;
+  return !!model && model.values.length <= 1;
 };
 
 /** Picks in the order to set them: the model first, since it brings its own efforts. */
@@ -71,7 +71,7 @@ export const ordered = (picks: Picks): [string, string][] =>
     .filter((p): p is [string, string] => p[1] !== undefined)
     .sort(([a], [b]) => Number(b === "model") - Number(a === "model"));
 
-/** The choice and value a pick means; an `AgentError` naming what is offered when it isn't there. */
+/** The choice a pick means, or an `AgentError`: naming what is offered, where the value isn't. */
 export function picked(
   choices: readonly Choice[],
   name: string,

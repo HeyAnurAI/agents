@@ -223,7 +223,13 @@ export type AgentInfo<Id extends string = string> = {
   error: Error | null;
 };
 
-export type AuthMethod = { id: string; name: string; description: string | null };
+export type AuthMethod = {
+  id: string;
+  name: string;
+  description: string | null;
+  /** Run as a command of the agent's, or done by the agent itself when asked. */
+  by: "command" | "agent";
+};
 
 export type Auth = {
   state: "authenticated" | "unauthenticated" | "unknown";

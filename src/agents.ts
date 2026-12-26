@@ -111,25 +111,34 @@ export class Agents<Id extends string = string> {
 
   /**
    * The models, efforts and modes an agent offers, before any session: for a menu. `set`
-   * tries some first, since a model can bring its own efforts. Starts the agent; sends it nothing.
+   * tries some first, since a model can bring its own efforts; one it doesn't offer is left
+   * out. Starts the agent; sends it nothing.
    */
   async choices(
     agent: Id,
     options: { cwd?: string; set?: Picks } = {},
   ): Promise<readonly Choice[]> {
-    const cwd = absolute(options.cwd ?? process.cwd());
-    const session = this.#session(agent, { cwd }, null, null);
+    const session = this.#session(
+      agent,
+      { cwd: absolute(options.cwd ?? process.cwd()) },
+      null,
+      null,
+    );
     try {
       await this.#start(session);
-      let choices = await session.allChoices();
-      if (options.set) {
-        await session.set(options.set);
-        choices = session.choices;
-      }
-      return choices;
+      await session.allChoices();
+      if (options.set) await session.tryPicks(options.set);
+      return session.choices;
     } finally {
-      await session.close({ delete: true });
+      // The answer needn't wait for the agent to put it away.
+      void session.close({ delete: true });
     }
+  }
+
+  /** Start an agent ahead of its first session, which then opens sooner. */
+  async start(agent: Id): Promise<{ version: string | null }> {
+    const { version } = await this.#connection(agent);
+    return { version };
   }
 
   /** Whether the person is signed in to an agent, and the ways to sign in it offers. */
@@ -377,6 +386,11 @@ function authOf(c: Connection, raw: unknown): Auth {
   return {
     state: r.state === "authenticated" || r.state === "unauthenticated" ? r.state : "unknown",
     account: typeof said === "string" ? said : null,
-    methods: c.signIns.map(({ id, name, description }) => ({ id, name, description })),
+    methods: c.signIns.map(({ id, name, description, args }) => ({
+      id,
+      name,
+      description,
+      by: args ? "command" : "agent",
+    })),
   };
 }
