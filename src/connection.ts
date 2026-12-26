@@ -11,6 +11,12 @@ export type Sink = {
   permission(params: acp.RequestPermissionRequest): Promise<acp.RequestPermissionResponse>;
 };
 
+/** What the `Agents` hear of it, beside its sessions' own updates. */
+type Heard = {
+  notification: (method: string, params: unknown) => void;
+  ended: (e: AgentError) => void;
+};
+
 export type SignInMethod = {
   id: string;
   name: string;
@@ -40,26 +46,27 @@ export class Connection {
   readonly #stop: () => Promise<void>;
   #conn!: acp.ClientConnection;
 
+  readonly definition: AgentDefinition;
+  readonly launch: Launch;
+  readonly #heard: Heard;
+
   private constructor(
-    readonly definition: AgentDefinition,
-    readonly launch: Launch,
+    definition: AgentDefinition,
+    launch: Launch,
     stop: () => Promise<void>,
-    private readonly heard: {
-      notification: (method: string, params: unknown) => void;
-      ended: (e: AgentError) => void;
-    },
+    heard: Heard,
   ) {
+    this.definition = definition;
+    this.launch = launch;
     this.#stop = stop;
+    this.#heard = heard;
   }
 
   /** Start the agent and shake hands. Throws an `AgentError` when it can't. */
   static async start(
     definition: AgentDefinition,
     client: string,
-    heard: {
-      notification: (method: string, params: unknown) => void;
-      ended: (e: AgentError) => void;
-    },
+    heard: Heard,
     /** Aborts, with an `AgentError`, to end it while it is still starting. */
     signal: AbortSignal,
     again = false,
@@ -192,7 +199,7 @@ export class Connection {
 
   #notified(method: string, params: unknown): void {
     if (method !== "session/update") {
-      this.heard.notification(method, params);
+      this.#heard.notification(method, params);
       return;
     }
     const { sessionId, update } = (params ?? {}) as { sessionId?: unknown; update?: unknown };
@@ -253,7 +260,7 @@ export class Connection {
     this.#waiting.clear();
     this.#sinks.clear();
     this.#unclaimed.clear();
-    if (!this.#silent) this.heard.ended(e);
+    if (!this.#silent) this.#heard.ended(e);
   }
 
   async stop(why: AgentError): Promise<void> {

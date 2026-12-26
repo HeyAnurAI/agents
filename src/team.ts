@@ -19,10 +19,16 @@ type Job = {
   cancel: () => void;
 };
 
+type StartTeammate = (name: string, member: Teammate, resume: string | null) => Promise<Session>;
+
 export class Team {
   readonly server: McpServer & { url: string };
   /** What the lead is told about it. */
   readonly about: string;
+  private readonly lead: Session;
+  private readonly members: Readonly<Record<string, Teammate>>;
+  private readonly earlier: NonNullable<SavedSession["team"]>;
+  private readonly start: StartTeammate;
   readonly #sessions = new Map<string, Session>();
   readonly #opening = new Map<string, Promise<Session>>();
   readonly #jobs = new Map<string, Job>();
@@ -32,17 +38,16 @@ export class Team {
   #closed = false;
 
   constructor(
-    private readonly lead: Session,
-    private readonly members: Readonly<Record<string, Teammate>>,
-    private readonly earlier: NonNullable<SavedSession["team"]>,
-    private readonly start: (
-      name: string,
-      member: Teammate,
-      resume: string | null,
-    ) => Promise<Session>,
+    lead: Session,
+    members: Readonly<Record<string, Teammate>>,
+    earlier: NonNullable<SavedSession["team"]>,
+    start: StartTeammate,
     mcp: LoopbackMcp,
-    private readonly waitMs = WAIT_MS,
   ) {
+    this.lead = lead;
+    this.members = members;
+    this.earlier = earlier;
+    this.start = start;
     const names = Object.keys(members);
     if (names.length === 0) throw new AgentError("unsupported", "A team needs a teammate.");
     for (const name of names)
@@ -161,7 +166,7 @@ export class Team {
     const late = new Promise<{ text: string }>((resolve) => {
       timer = setTimeout(() => {
         resolve({ text: `${name} is still working. Call wait_for_teammate to go on waiting.` });
-      }, this.waitMs);
+      }, WAIT_MS);
     });
     try {
       return await Promise.race([job.done, late]);
