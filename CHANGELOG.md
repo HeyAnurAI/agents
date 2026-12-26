@@ -5,6 +5,8 @@ before 1.0, a minor release may change the interface, and says how here.
 
 ## Unreleased
 
+## 0.2.0 (2026-12-26)
+
 ### Added
 
 - `open({ save: false })` keeps a session out of its agent's history: nothing of it is written to
