@@ -1,5 +1,9 @@
 # @heyanurai/agents
 
+[![npm](https://img.shields.io/npm/v/@heyanurai/agents)](https://www.npmjs.com/package/@heyanurai/agents)
+[![CI](https://github.com/HeyAnurAI/agents/actions/workflows/ci.yml/badge.svg)](https://github.com/HeyAnurAI/agents/actions/workflows/ci.yml)
+[![license](https://img.shields.io/npm/l/@heyanurai/agents)](LICENSE)
+
 Run the coding agents people already have, Claude Code, Codex, Kiro and others, from your
 TypeScript app through one interface, and let them work together.
 
@@ -26,8 +30,11 @@ const { text, stopReason, usage } = await turn.result;
 await agents.close();
 ```
 
-> **Not on npm yet.** To try it, clone this repo, run `pnpm install && pnpm build`, and add it to
-> your project with `pnpm add link:../agents`.
+```sh
+npm install @heyanurai/agents
+```
+
+Claude Code and Codex each need one more package: see [Agents](#agents).
 
 ## Agents
 
@@ -216,7 +223,7 @@ const guarded = {
 } satisfies AgentDefinition;
 ```
 
-The parts are described in [`src/types.ts`](src/types.ts), under `AgentDefinition`.
+The parts are described in [`src/types.ts`](https://github.com/HeyAnurAI/agents/blob/main/src/types.ts), under `AgentDefinition`.
 
 ## In a packaged app
 

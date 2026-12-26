@@ -1,0 +1,62 @@
+# A version tag (pushed by `pnpm release`) is tested, published to npm with provenance, and
+# given a GitHub Release with its changelog section. npm trusts this workflow (trusted
+# publishing), so no token is kept anywhere.
+#
+# Actions are pinned to a commit, as a tag can be moved: change the commit and its version together.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  # Tested without the right to publish, which only the job after it has.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+      - run: pnpm install --frozen-lockfile
+      - name: The tag is package.json's version
+        run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+      - run: pnpm test
+      - run: pnpm lint
+      - name: npm publishes package.json as written
+        run: |
+          npx --yes npm@latest publish --dry-run 2>&1 | tee publish.txt
+          ! grep -q "auto-corrected" publish.txt
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+      - run: pnpm install --frozen-lockfile
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install --global npm@latest
+      # The first version is published by hand: npm trusts a workflow only for a package it has.
+      - name: Publish, unless npm has this version
+        run: npm view "@heyanurai/agents@${GITHUB_REF_NAME#v}" version 2>/dev/null | grep -q . || npm publish
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/release.mjs notes "${GITHUB_REF_NAME#v}" > notes.md
+          gh release create "$GITHUB_REF_NAME" --title "${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag
