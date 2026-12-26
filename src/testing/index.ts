@@ -28,6 +28,8 @@ export type ScriptedAgentOptions<Id extends string> = {
   /** Its models, modes and efforts, as ACP's `configOptions`. */
   configOptions?: Raw[];
   capabilities?: acp.AgentCapabilities;
+  /** The sign-ins it offers, as ACP's `authMethods`. */
+  authMethods?: acp.AuthMethod[];
   /** Changes to the definition itself, such as `opened`. */
   definition?: Partial<AgentDefinition<Id>>;
 };
@@ -77,6 +79,7 @@ export function scriptedAgent<const Id extends string = "scripted">(
         return {
           protocolVersion: acp.PROTOCOL_VERSION,
           agentInfo: { name: "scripted", version: "1.0.0" },
+          authMethods: options.authMethods ?? [],
           agentCapabilities: options.capabilities ?? {
             loadSession: true,
             mcpCapabilities: { http: true, sse: false },
@@ -195,7 +198,7 @@ export function scriptedAgent<const Id extends string = "scripted">(
     id: (options.id ?? "scripted") as Id,
     name: options.name ?? "Scripted",
     launch,
-    supports: { noTools: true, noPersonalSettings: true },
+    strict: { noTools: {}, noPersonalSettings: {} },
     ...options.definition,
     requests,
     crash: () => {

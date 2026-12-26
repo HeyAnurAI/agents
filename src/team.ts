@@ -132,7 +132,7 @@ export class Team {
   #ask(name: string, args: Record<string, unknown>): Promise<{ text: string; error?: boolean }> {
     const task = typeof args.task === "string" ? args.task.trim() : "";
     if (!task) return Promise.resolve({ text: "Say what the task is.", error: true });
-    if (this.#closed || !this.lead.running)
+    if (this.#closed || !this.lead.working)
       return Promise.resolve({ text: "Your turn is over.", error: true });
     if (this.#jobs.get(name)?.finished === false)
       return Promise.resolve({
@@ -172,16 +172,18 @@ export class Team {
 
   #work(name: string, task: string): Job {
     let turn: Turn | null = null;
-    let cancelled = false;
+    const cancel = Promise.withResolvers<null>();
     const stopped = (): { text: string; error: true } => {
       this.#tell(name, { type: "cancelled" });
       return { text: `${name}'s work was cancelled.`, error: true };
     };
     const run = async (): Promise<{ text: string; error?: boolean }> => {
       try {
-        const session = await this.#session(name);
-        // Cancelled while its session was opening.
-        if (cancelled) return stopped();
+        const opening = this.#session(name);
+        opening.catch(() => undefined);
+        // Cancelled while its session was opening: not waited for.
+        const session = await Promise.race([opening, cancel.promise]);
+        if (!session) return stopped();
         turn = session.send(task);
         const result = await turn.result;
         if (result.stopReason === "cancelled") return stopped();
@@ -200,7 +202,7 @@ export class Team {
         job.finished = true;
       }),
       cancel: () => {
-        cancelled = true;
+        cancel.resolve(null);
         turn?.cancel();
       },
     };
@@ -243,10 +245,10 @@ export class Team {
   }
 
   /** The lead's turn is over: no one is left to hear what its teammates still do. */
-  leadEnded(): void {
+  leadEnded(sent: boolean): void {
     for (const job of this.#jobs.values()) if (!job.finished) job.cancel();
     this.#jobs.clear();
-    if (!this.#found && !this.#warned) {
+    if (sent && !this.#found && !this.#warned) {
       this.#warned = true;
       this.lead.emit({
         type: "notice",
@@ -255,10 +257,10 @@ export class Team {
     }
   }
 
-  async close(): Promise<void> {
+  async close(remove: boolean): Promise<void> {
     this.#closed = true;
     this.#remove();
     for (const job of this.#jobs.values()) job.cancel();
-    await Promise.all([...this.#sessions.values()].map((s) => s.close()));
+    await Promise.all([...this.#sessions.values()].map((s) => s.close({ delete: remove })));
   }
 }

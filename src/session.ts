@@ -8,7 +8,7 @@ import type {
 import { choiceFor, choicesOf, modelsPending, ordered, picked } from "./choices.ts";
 import type { Connection } from "./connection.ts";
 import { AgentError, agentError, sessionGone } from "./errors.ts";
-import { eventOf, mergeCall, toolOf, usageOf } from "./read.ts";
+import { eventOf, merge, mergeCall, toolOf, usageOf } from "./read.ts";
 import type { Team } from "./team.ts";
 import { TurnControl, type Turn } from "./turn.ts";
 import type {
@@ -38,6 +38,8 @@ export type SessionHost = {
  * before it forces it, so less would give up on a turn that was about to end.
  */
 const CANCEL_MS = 45_000;
+/** How long a session waits, to open again, for its agent to have closed it. */
+const LEAVE_MS = 10_000;
 /** How long to wait for a list of models that comes after its session has opened. */
 const LATE_MODELS_MS = 8_000;
 
@@ -63,7 +65,11 @@ export class Session {
   #conn: Connection | null = null;
   #opening: Promise<void> | null = null;
   #choices: readonly Choice[] = [];
+  /** The newest turn sent, which may still wait for a cancelled one to end. */
   #turn: TurnControl | null = null;
+  /** The turn its agent is on: what it says and asks belongs to this one. */
+  #current: TurnControl | null = null;
+  #leaving: Promise<void> | null = null;
   #replaying = false;
   #closed = false;
   /** @internal */
@@ -100,7 +106,13 @@ export class Session {
   /** What to store to continue it later, with `open({ resume })`. */
   get saved(): SavedSession {
     const team = this.team?.saved();
-    return { agent: this.agent, id: this.id, cwd: this.cwd, ...(team ? { team } : {}) };
+    return {
+      agent: this.agent,
+      id: this.id,
+      cwd: this.cwd,
+      ...(this.used ? {} : { unused: true as const }),
+      ...(team ? { team } : {}),
+    };
   }
 
   /** The models, modes, efforts and other settings its agent offers now. */
@@ -111,6 +123,11 @@ export class Session {
   /** Whether a turn is running. */
   get running(): boolean {
     return this.#turn !== null;
+  }
+
+  /** Whether its agent is on a turn that no one has cancelled. @internal */
+  get working(): boolean {
+    return this.#current !== null && !this.#current.cancelled && !this.#current.over;
   }
 
   /** Whether it is open in its agent now. One that isn't reopens with its next message. @internal */
@@ -164,13 +181,21 @@ export class Session {
     this.#closed = true;
     const turn = this.#turn;
     turn?.cancel();
-    await this.team?.close();
-    await this.#opening?.catch(() => undefined);
+    const remove = options.delete === true;
+    await this.team?.close(remove);
     await turn?.settled;
     const conn = this.#conn;
+    // One still opening closes itself once it has: its agent may take long to answer, or never.
     if (conn) {
-      await this.#leave(conn, options.delete === true);
+      const left = this.#leave(conn, remove);
       this.emit({ type: "closed", reason: "app" });
+      await left;
+    } else if (remove && this.used) {
+      // Closed for being idle, or with its agent, which still has it.
+      const sessionId = this.id;
+      const again = await this.#host.connection(this.agent).catch(() => null);
+      if (again?.capabilities.sessionCapabilities?.delete)
+        await again.ask("session/delete", { sessionId }).catch(() => undefined);
     }
     this.#host.forget(this);
   }
@@ -179,7 +204,7 @@ export class Session {
 
   /** @internal */
   emit(event: SessionEvent): void {
-    this.#turn?.push(event);
+    this.#current?.push(event);
     for (const listener of this.#listeners)
       try {
         listener(event);
@@ -213,8 +238,9 @@ export class Session {
   async rest(): Promise<void> {
     const conn = this.#conn;
     if (!conn || this.#turn || this.#opening) return;
-    await this.#leave(conn, false);
+    const left = this.#leave(conn, false);
     this.emit({ type: "closed", reason: "idle" });
+    await left;
   }
 
   /** Its agent's process ended. Its running turn fails by the request it was waiting on. @internal */
@@ -230,16 +256,34 @@ export class Session {
     return new AgentError("closed", "This session is closed.");
   }
 
-  async #leave(conn: Connection, remove: boolean): Promise<void> {
+  #leave(conn: Connection, remove: boolean): Promise<void> {
     const sessionId = this.id;
     this.#conn = null;
     conn.release(sessionId);
-    await conn.ask("session/close", { sessionId }).catch(() => undefined);
-    if (remove && conn.capabilities.sessionCapabilities?.delete)
-      await conn.ask("session/delete", { sessionId }).catch(() => undefined);
+    const leaving = (async () => {
+      await conn.ask("session/close", { sessionId }).catch(() => undefined);
+      if (remove && conn.capabilities.sessionCapabilities?.delete)
+        await conn.ask("session/delete", { sessionId }).catch(() => undefined);
+    })().finally(() => {
+      if (this.#leaving === leaving) this.#leaving = null;
+    });
+    this.#leaving = leaving;
+    return leaving;
+  }
+
+  /** An agent still closing a session refuses to open it: waited for, but not for ever. */
+  async #left(): Promise<void> {
+    if (!this.#leaving) return;
+    let timer: NodeJS.Timeout | undefined;
+    const enough = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, LEAVE_MS);
+    });
+    await Promise.race([this.#leaving, enough]);
+    clearTimeout(timer);
   }
 
   async #open(): Promise<void> {
+    await this.#left();
     const conn = await this.#host.connection(this.agent);
     // One never sent a message isn't kept by its agent: it opens anew.
     const resume = this.used ? this.#id : null;
@@ -310,12 +354,14 @@ export class Session {
 
   /** The request that opens it, refused here when its agent can't do what it asks. */
   #params(conn: Connection, setup: SessionSetup): Raw {
-    const { name, supports, session } = this.#definition;
+    const { name, strict, session } = this.#definition;
     const can = conn.capabilities.sessionCapabilities;
     const cant = (what: string): AgentError =>
       new AgentError("unsupported", `${name} can't ${what}.`);
-    if (setup.tools === "none" && !supports?.noTools) throw cant("promise to run with no tools");
-    if (setup.personalSettings === false && !supports?.noPersonalSettings)
+    const noTools = setup.tools === "none";
+    const noPersonal = setup.personalSettings === false;
+    if (noTools && !strict?.noTools) throw cant("promise to run with no tools");
+    if (noPersonal && !strict?.noPersonalSettings)
       throw cant("leave out the person's own settings");
     const servers = [...(setup.mcpServers ?? []), ...(this.team ? [this.team.server] : [])];
     if (servers.some((s) => "url" in s) && !conn.capabilities.mcpCapabilities?.http)
@@ -333,6 +379,10 @@ export class Session {
     const text = words.filter(Boolean).join("\n\n");
 
     const own = session?.(setup) ?? {};
+    // Over the definition's own, so that an app changing `session` can't lose them.
+    let meta = own.meta ?? {};
+    if (noTools) meta = merge(meta, strict?.noTools ?? {});
+    if (noPersonal) meta = merge(meta, strict?.noPersonalSettings ?? {});
     return {
       cwd: this.cwd,
       mcpServers: servers.map(acpServer),
@@ -346,7 +396,7 @@ export class Session {
           }
         : {}),
       ...own.params,
-      ...(own.meta ? { _meta: own.meta } : {}),
+      ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
     };
   }
 
@@ -433,7 +483,12 @@ export class Session {
     }
     // Its history, said again as it loads: only how full its context is still holds.
     if (this.#replaying && u.sessionUpdate !== "usage_update") return;
-    const own = this.#definition.read?.(u);
+    let own: SessionEvent | null | undefined;
+    try {
+      own = this.#definition.read?.(u);
+    } catch {
+      // Its own way of reading failed on this one: read the usual way.
+    }
     if (own === null) return;
     if (own) this.emit(own);
     else if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
@@ -445,7 +500,7 @@ export class Session {
   }
 
   async #asked(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
-    const turn = this.#turn;
+    const turn = this.#current;
     if (!turn || turn.cancelled || turn.over) return CANCELLED;
     const raw = params as unknown as Raw;
     const id = params.toolCall.toolCallId;
@@ -499,12 +554,21 @@ export class Session {
 
   async #run(control: TurnControl, prompt: ContentBlock[], before?: Promise<void>): Promise<void> {
     // Over or cancelled: an agent waiting on a teammate couldn't stop until that one did.
-    control.signal.addEventListener("abort", () => this.team?.leadEnded(), { once: true });
+    control.signal.addEventListener(
+      "abort",
+      () => {
+        // A turn cancelled while it waited for the one before has no teammates at work.
+        if (this.#current === control) this.team?.leadEnded(control.sent);
+      },
+      { once: true },
+    );
     try {
       await before;
+      this.#current = control;
       for (const [id, call] of this.#calls)
         if (call.status === "completed" || call.status === "failed") this.#calls.delete(id);
-      let fresh = !control.cancelled && (await this.open());
+      // Its session may take long to open: a cancel doesn't wait for it.
+      let fresh = !control.cancelled && (await control.unlessCancelled(this.open())) === true;
       for (;;) {
         if (control.cancelled) {
           control.end("cancelled");
@@ -521,7 +585,7 @@ export class Session {
           if (fresh || control.isCancelled() || !sessionGone(e)) throw e;
           this.#conn?.release(this.id);
           this.#conn = null;
-          fresh = await this.open();
+          fresh = (await control.unlessCancelled(this.open())) === true;
         }
       }
     } catch (e) {
@@ -529,6 +593,7 @@ export class Session {
       if (control.cancelled && error.code === "failed") control.end("cancelled");
       else control.fail(error);
     } finally {
+      if (this.#current === control) this.#current = null;
       if (this.#turn === control) this.#turn = null;
       this.lastUsed = Date.now();
       this.#host.changed(this);
@@ -539,6 +604,7 @@ export class Session {
     const conn = this.#conn;
     if (!conn) throw new AgentError("stopped", `${this.#definition.name} stopped.`);
     const sessionId = this.id;
+    control.sent = true;
     if (!this.used) {
       this.used = true;
       this.#host.changed(this);

@@ -60,9 +60,11 @@ export class Connection {
       notification: (method: string, params: unknown) => void;
       ended: (e: AgentError) => void;
     },
+    /** Aborts, with an `AgentError`, to end it while it is still starting. */
+    signal: AbortSignal,
     again = false,
   ): Promise<Connection> {
-    const launch = await definition.launch();
+    const launch = await orAborted(Promise.resolve(definition.launch()), signal);
     let stream: acp.Stream;
     let child: AgentProcess | null = null;
     if ("stream" in launch) stream = launch.stream;
@@ -95,6 +97,11 @@ export class Connection {
       c.#end(new AgentError("stopped", `${definition.name} stopped.`));
       await c.#stop();
     });
+    const stop = (): void => {
+      c.#quiet();
+      c.#end(signal.reason as AgentError);
+    };
+    signal.addEventListener("abort", stop, { once: true });
     try {
       const init = (await c.ask("initialize", {
         protocolVersion: acp.PROTOCOL_VERSION,
@@ -115,12 +122,13 @@ export class Connection {
         description: m.description ?? null,
         args: "type" in m ? (m.args ?? []) : null,
       }));
-      if ((await definition.ready?.(c.ask)) === "again") {
+      const ready = definition.ready?.(c.ask);
+      if (ready && (await orAborted(ready, signal)) === "again") {
         if (again)
           throw new AgentError("failed", `${definition.name} asked to be started again, twice.`);
         c.#quiet();
         await c.#stop();
-        return await Connection.start(definition, client, heard, true);
+        return await Connection.start(definition, client, heard, signal, true);
       }
       // A failure only means its choices are shown as it gives them.
       c.models = (await definition.models?.(c.ask).catch(() => null)) ?? null;
@@ -130,6 +138,8 @@ export class Connection {
       c.#quiet();
       await c.#stop();
       throw why;
+    } finally {
+      signal.removeEventListener("abort", stop);
     }
   }
 
@@ -168,7 +178,12 @@ export class Connection {
         transform: (message, out) => {
           if (!("method" in message) || "id" in message || message.method.startsWith("$/"))
             out.enqueue(message);
-          else this.#notified(message.method, message.params);
+          else
+            try {
+              this.#notified(message.method, message.params);
+            } catch {
+              // One message that can't be read mustn't end every session on this agent.
+            }
         },
       }),
     );
@@ -245,4 +260,17 @@ export class Connection {
     this.#end(why);
     await this.#stop();
   }
+}
+
+function orAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const stop = (): void => {
+      reject(signal.reason as Error);
+    };
+    if (signal.aborted) stop();
+    signal.addEventListener("abort", stop, { once: true });
+    work.then(resolve, reject).finally(() => {
+      signal.removeEventListener("abort", stop);
+    });
+  });
 }

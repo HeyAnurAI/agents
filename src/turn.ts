@@ -61,6 +61,8 @@ export class TurnControl {
   error: AgentError | null = null;
   over = false;
   cancelled = false;
+  /** Whether its message went to the agent. */
+  sent = false;
   /** What cancelling does once the message is with the agent. */
   onCancel: (() => void) | null = null;
 
@@ -96,6 +98,16 @@ export class TurnControl {
   /** `cancelled`, asked again after a wait: it may have changed meanwhile. */
   isCancelled(): boolean {
     return this.cancelled;
+  }
+
+  /** `work`, or null as soon as the turn is cancelled. */
+  async unlessCancelled<T>(work: Promise<T>): Promise<T | null> {
+    const stopped = new Promise<null>((resolve) => {
+      this.signal.addEventListener("abort", () => resolve(null), { once: true });
+    });
+    // Left behind by a cancel, it may still fail with no one listening.
+    work.catch(() => undefined);
+    return Promise.race([work, stopped]);
   }
 
   more(): Promise<undefined> {

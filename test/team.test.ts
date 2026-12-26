@@ -216,6 +216,34 @@ describe("a team", () => {
   });
 });
 
+describe("teams that overlap", () => {
+  it("each reach their own tools when opened at once", async () => {
+    const { open } = team(
+      (t) => call(t, "ask_teammate", { name: "bob", task: "a" }),
+      () => "ok",
+    );
+    const sessions = await Promise.all([open(), open(), open()]);
+    const said = await Promise.all(sessions.map((s) => s.send("Go").result));
+    expect(said.map((r) => r.text)).toEqual(["ok", "ok", "ok"]);
+  });
+
+  it("take no work from a lead that was cancelled", async () => {
+    const helper = vi.fn(() => "ok");
+    let answer = "";
+    const { open } = team(async (t) => {
+      await until(t.signal);
+      answer = await call(t, "ask_teammate", { name: "bob", task: "a", wait: false });
+      return "";
+    }, helper);
+    const turn = (await open()).send("Go");
+    await new Promise((r) => setTimeout(r, 10));
+    turn.cancel();
+    await turn.result;
+    expect(answer).toBe("Your turn is over.");
+    expect(helper).not.toHaveBeenCalled();
+  });
+});
+
 describe("the tool server", () => {
   it("answers only its own computer's programs with a key", async () => {
     const mcp = new LoopbackMcp();

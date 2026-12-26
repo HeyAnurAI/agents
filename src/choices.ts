@@ -6,7 +6,8 @@ const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 
 function valuesOf(options: unknown): Choice["values"] {
   if (!Array.isArray(options)) return [];
-  return (options as Raw[]).flatMap((o) => {
+  return (options as (Raw | null)[]).flatMap((o) => {
+    if (typeof o !== "object" || o === null) return [];
     // Values may come in groups, each with a name of its own.
     if (Array.isArray(o.options)) return valuesOf(o.options);
     const value = str(o.value);
@@ -19,7 +20,8 @@ function valuesOf(options: unknown): Choice["values"] {
 /** `models`: the only ones to offer, where the agent's own list says which it can run. */
 export function choicesOf(raw: unknown, models: readonly string[] | null = null): Choice[] {
   if (!Array.isArray(raw)) return [];
-  return (raw as Raw[]).flatMap((o) => {
+  return (raw as (Raw | null)[]).flatMap((o) => {
+    if (typeof o !== "object" || o === null) return [];
     const id = str(o.id);
     const toggle = o.type === "boolean";
     const current = toggle ? String(o.currentValue === true) : str(o.currentValue);

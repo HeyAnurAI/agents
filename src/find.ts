@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import spawn from "cross-spawn";
 import { AgentError } from "./errors.ts";
+import { childEnv } from "./process.ts";
 
 const windows = process.platform === "win32";
 
@@ -64,10 +65,15 @@ export async function findProgram(
 }
 
 /** The first x.y.z a program's `--version` says, or null. */
-export function programVersion(file: string): Promise<string | null> {
+export function programVersion(file: string, pathEnv: string): Promise<string | null> {
   return new Promise((resolve) => {
     let out = "";
-    const child = spawn(file, ["--version"], { stdio: ["ignore", "pipe", "ignore"] });
+    const child = spawn(file, ["--version"], {
+      // With the PATH it was found on: a script may need a Node that only that one has.
+      env: childEnv({ PATH: pathEnv }),
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
     const timer = setTimeout(() => child.kill(), 8000);
     const done = (): void => {
       clearTimeout(timer);
@@ -108,7 +114,7 @@ export async function installed(agent: {
         ? `${agent.name} isn't at ${agent.executable}.`
         : `${agent.name} isn't installed: no "${agent.program}" was found on this computer.`,
     );
-  const version = await programVersion(file);
+  const version = await programVersion(file, pathEnv);
   if (agent.minVersion && version && !atLeast(version, agent.minVersion))
     throw new AgentError(
       "too-old",

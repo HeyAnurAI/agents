@@ -11,7 +11,11 @@ if (process.argv.includes("login")) {
   console.log("Open https://example.com/login?code=1 to sign in");
   process.exit(process.env.FIXTURE_LOGIN_FAILS ? 1 : 0);
 }
+const signIn = process.env.FIXTURE_SIGN_IN;
 const agent = scriptedAgent({
+  authMethods: signIn
+    ? [{ type: "terminal", id: "own", name: "Own", args: JSON.parse(signIn) as string[] }]
+    : [],
   reply: ({ prompt }) => {
     if (prompt === "crash") {
       console.error("out of memory");

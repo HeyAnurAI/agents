@@ -146,22 +146,13 @@ export function claudeCode(options: AdapterOptions = {}): AgentDefinition<"claud
       },
       options,
     ),
-    supports: { noTools: true, noPersonalSettings: true },
-    session: ({ tools, personalSettings }) => {
-      const none = tools === "none";
-      if (!none && personalSettings !== false) return {};
-      return {
-        meta: {
-          claudeCode: {
-            options: {
-              // Only the MCP servers given to the session: none of the person's, nor connectors.
-              strictMcpConfig: true,
-              ...(none ? { tools: [] } : {}),
-              ...(personalSettings === false ? { settingSources: [] } : {}),
-            },
-          },
-        },
-      };
+    strict: {
+      // With `strictMcpConfig`, only the MCP servers given to the session: none of the
+      // person's own, and no connectors.
+      noTools: { claudeCode: { options: { tools: [], strictMcpConfig: true } } },
+      noPersonalSettings: {
+        claudeCode: { options: { settingSources: [], strictMcpConfig: true } },
+      },
     },
     serverOf: (call) => {
       const name = metaOf(call, "claudeCode")?.toolName;

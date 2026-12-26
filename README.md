@@ -213,7 +213,7 @@ const guarded = {
   session: ({ context }) => ({ meta: guardFor(context) }),
   // Runs once the session has its ID, before anything is sent. Throwing closes it.
   opened: async (id, { context }) => checkGuard(id, context),
-};
+} satisfies AgentDefinition;
 ```
 
 The parts are described in [`src/types.ts`](src/types.ts), under `AgentDefinition`.
@@ -244,7 +244,7 @@ const agents = new Agents({ agents: [agent] });
 
 ## Requirements
 
-Node 22 or newer, or Electron or Bun of the same age. It doesn't run in a browser. The tests run on
+In TypeScript, `@types/node` too. Node 22 or newer, or Electron or Bun of the same age. It doesn't run in a browser. The tests run on
 macOS, Linux and Windows; real agents have been tried on macOS only.
 
 ## License

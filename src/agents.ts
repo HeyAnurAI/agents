@@ -34,6 +34,8 @@ const LIMITS: Limits = { sessions: 8, idleMs: 15 * 60_000, quietMs: 2 * 60_000 }
 export class Agents<Id extends string = string> {
   readonly #definitions = new Map<string, AgentDefinition<Id>>();
   readonly #connections = new Map<string, Promise<Connection>>();
+  /** Ends an agent that is still starting. */
+  readonly #starting = new Map<string, AbortController>();
   readonly #sessions = new Set<Session>();
   readonly #listeners = new Set<(event: AgentsEvent<Id>) => void>();
   readonly #signingIn = new Set<() => void>();
@@ -78,13 +80,16 @@ export class Agents<Id extends string = string> {
   async open(options: OpenOptions<Id>): Promise<Session> {
     const saved = typeof options.resume === "object" ? options.resume : null;
     const agent = options.agent ?? saved?.agent ?? "";
-    const id = saved?.id ?? (typeof options.resume === "string" ? options.resume : null);
+    const given = typeof options.resume === "string" ? options.resume : null;
+    const id = saved ? (saved.unused ? null : saved.id) : given;
     if (saved && saved.agent !== agent)
       throw new AgentError("resume-failed", `That session is ${saved.agent}'s, not ${agent}'s.`);
     const cwd = absolute(options.cwd ?? saved?.cwd ?? process.cwd());
     const session = this.#session(agent, { ...options, cwd }, id, null);
     if (options.team) {
+      for (const member of Object.values(options.team)) this.#definition(member.agent);
       await this.#mcp.start();
+      if (this.#closed) throw this.#closedError();
       const permission = options.permission ?? this.#permission;
       session.team = new Team(
         session,
@@ -103,7 +108,6 @@ export class Agents<Id extends string = string> {
         },
         this.#mcp,
       );
-      for (const member of Object.values(options.team)) this.#definition(member.agent);
     }
     await this.#start(session, options.signal);
     return session;
@@ -157,12 +161,16 @@ export class Agents<Id extends string = string> {
     options: { onUrl?: (url: string) => void; signal?: AbortSignal } = {},
   ): Promise<Auth> {
     const c = await this.#connection(agent);
+    if (this.#closed) throw this.#closedError();
     const how = c.signIns.find((m) => m.id === method);
     if (!how) throw new AgentError("unsupported", `${agent} has no sign-in "${method}".`);
+    if (options.signal?.aborted) throw signInStopped();
     if (how.args === null)
-      await c.ask("authenticate", { methodId: method }).catch((e: unknown) => {
-        throw agentError(e);
-      });
+      await unlessAborted(c.ask("authenticate", { methodId: method }), options.signal).catch(
+        (e: unknown) => {
+          throw options.signal?.aborted ? signInStopped() : agentError(e);
+        },
+      );
     else {
       await this.#runSignIn(c, how.args, options);
       await this.stop(agent, { reason: "It starts again with the new sign-in." });
@@ -175,9 +183,11 @@ export class Agents<Id extends string = string> {
    * again, in a new one, with their next message.
    */
   async stop(agent: Id, options: { reason?: string } = {}): Promise<void> {
-    const c = await this.#connections.get(agent)?.catch(() => null);
-    const name = this.#definition(agent).name;
-    await c?.stop(new AgentError("stopped", options.reason ?? `${name} was stopped.`));
+    const { name } = this.#definition(agent);
+    const why = new AgentError("stopped", options.reason ?? `${name} was stopped.`);
+    const connection = this.#connections.get(agent);
+    this.#starting.get(agent)?.abort(why);
+    await (await connection?.catch(() => null))?.stop(why);
   }
 
   setLimits(limits: Partial<Limits>): void {
@@ -198,6 +208,7 @@ export class Agents<Id extends string = string> {
     clearInterval(this.#timer);
     for (const stop of this.#signingIn) stop();
     const why = new AgentError("closed", "The agents were closed.");
+    for (const starting of this.#starting.values()) starting.abort(why);
     await Promise.all(
       [...this.#connections.values()].map(async (c) => (await c.catch(() => null))?.stop(why)),
     );
@@ -210,6 +221,10 @@ export class Agents<Id extends string = string> {
   }
 
   // ── Inside ──────────────────────────────────────────────────────────────────
+
+  #closedError(): AgentError {
+    return new AgentError("closed", "These agents were closed.");
+  }
 
   #definition(agent: string): AgentDefinition<Id> {
     const d = this.#definitions.get(agent);
@@ -225,7 +240,7 @@ export class Agents<Id extends string = string> {
     teammate: string | null,
     permission: PermissionHandler | undefined = this.#permission,
   ): Session {
-    if (this.#closed) throw new AgentError("closed", "These agents were closed.");
+    if (this.#closed) throw this.#closedError();
     return new Session(
       {
         connection: (a) => this.#connection(a),
@@ -245,44 +260,52 @@ export class Agents<Id extends string = string> {
 
   async #start(session: Session, signal?: AbortSignal): Promise<void> {
     this.#sessions.add(session);
-    const stop = (): void => void session.close();
-    signal?.addEventListener("abort", stop, { once: true });
     try {
-      signal?.throwIfAborted();
-      await session.open();
+      await unlessAborted(session.open(), signal);
     } catch (e) {
+      // One its agent is still opening closes itself once it has.
       await session.close();
       throw agentError(e);
-    } finally {
-      signal?.removeEventListener("abort", stop);
     }
   }
 
   #connection(agent: string): Promise<Connection> {
-    if (this.#closed) return Promise.reject(new AgentError("closed", "These agents were closed."));
+    if (this.#closed) return Promise.reject(this.#closedError());
     const now = this.#connections.get(agent);
     if (now) return now;
     const definition = this.#definition(agent);
     const { id } = definition;
     let mine: Connection | null = null;
+    const stop = new AbortController();
+    this.#starting.set(agent, stop);
+    let said = false;
     const gone = (reason: string): void => {
+      if (this.#starting.get(agent) === stop) this.#starting.delete(agent);
+      if (said) return;
+      said = true;
       if (this.#connections.get(agent) === starting) this.#connections.delete(agent);
       this.#emit({ type: "status", agent: id, running: false, version: null, reason });
     };
-    const starting: Promise<Connection> = Connection.start(definition, this.#client, {
-      notification: (method, params) => {
-        if (method === "auth/status_update" && mine)
-          this.#emit({ type: "auth", agent: id, auth: authOf(mine, params) });
-        else this.#emit({ type: "extension", agent: id, method, params });
+    const starting: Promise<Connection> = Connection.start(
+      definition,
+      this.#client,
+      {
+        notification: (method, params) => {
+          if (method === "auth/status_update" && mine)
+            this.#emit({ type: "auth", agent: id, auth: authOf(mine, params) });
+          else this.#emit({ type: "extension", agent: id, method, params });
+        },
+        ended: (e) => {
+          gone(e.message);
+          if (mine) for (const s of this.#sessions) s.agentEnded(mine);
+          this.#count();
+        },
       },
-      ended: (e) => {
-        gone(e.message);
-        if (mine) for (const s of this.#sessions) s.agentEnded(mine);
-        this.#count();
-      },
-    }).then(
+      stop.signal,
+    ).then(
       (c) => {
         mine = c;
+        this.#starting.delete(agent);
         if (!c.ended)
           this.#emit({
             type: "status",
@@ -344,7 +367,6 @@ export class Agents<Id extends string = string> {
     const { launch } = c;
     if (!("command" in launch))
       throw new AgentError("unsupported", "This agent has no command to sign in with.");
-    options.signal?.throwIfAborted();
     const child = start(launch.command, [...(launch.args ?? []), ...args], launch.env);
     const stop = (): void => void end(child);
     this.#signingIn.add(stop);
@@ -367,11 +389,9 @@ export class Agents<Id extends string = string> {
         child.on("exit", resolve);
       });
       if (code === 0) return;
+      if (code === null || options.signal?.aborted) throw signInStopped();
       const last = out.trim().split("\n").at(-1);
-      throw new AgentError(
-        "sign-in-required",
-        code === null ? "The sign-in was stopped." : last || "The sign-in didn't finish.",
-      );
+      throw new AgentError("sign-in-required", last || "The sign-in didn't finish.");
     } finally {
       this.#signingIn.delete(stop);
       options.signal?.removeEventListener("abort", stop);
@@ -393,4 +413,26 @@ function authOf(c: Connection, raw: unknown): Auth {
       by: args ? "command" : "agent",
     })),
   };
+}
+
+const signInStopped = (): AgentError =>
+  new AgentError("sign-in-required", "The sign-in was stopped.");
+
+/** `work`, unless the app gives up on it first: what it comes to then is no one's. */
+async function unlessAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return work;
+  let stop = (): void => undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    stop = () => {
+      reject(new AgentError("closed", "It was called off.", { cause: signal.reason }));
+    };
+    if (signal.aborted) stop();
+    signal.addEventListener("abort", stop, { once: true });
+  });
+  work.catch(() => undefined);
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
 }

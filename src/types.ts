@@ -121,6 +121,8 @@ export type SavedSession = {
   agent: string;
   id: string;
   cwd: string;
+  /** Saved before any message: its agent has nothing to continue, so it opens anew. */
+  unused?: true;
   team?: Record<string, { agent: string; id: string; cwd: string }>;
 };
 
@@ -211,8 +213,11 @@ export type AgentDefinition<Id extends string = string> = {
   read?: (update: Raw) => SessionEvent | null | undefined;
   /** The MCP server a tool call goes to, from fields the model can't write. */
   serverOf?: (call: Raw) => string | null;
-  /** Which of the stricter options it can keep to. */
-  supports?: { noTools?: boolean; noPersonalSettings?: boolean };
+  /**
+   * The `_meta` that holds it to `tools: "none"` and to `personalSettings: false`. Sent over
+   * whatever `session` gives; without one, a session asking for it is refused.
+   */
+  strict?: { noTools?: Raw; noPersonalSettings?: Raw };
 };
 
 export type AgentInfo<Id extends string = string> = {

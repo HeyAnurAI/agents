@@ -4,25 +4,24 @@ import type { Raw, SessionEvent, ToolCall, ToolStatus, Usage } from "./types.ts"
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const list = (v: unknown): readonly unknown[] => (Array.isArray(v) ? v : []);
 
+const object = (v: unknown): v is Raw => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** `over` laid on `under`, objects inside them too. */
+export function merge(under: Raw, over: Raw): Raw {
+  const merged: Raw = { ...under };
+  for (const [k, v] of Object.entries(over)) {
+    const was = merged[k];
+    merged[k] = object(was) && object(v) ? merge(was, v) : v;
+  }
+  return merged;
+}
+
 /** A tool call's messages so far as one: ACP sends only what changed. */
 export function mergeCall(before: Raw | undefined, update: Raw): Raw {
   const merged: Raw = { ...before };
   for (const [k, v] of Object.entries(update)) if (v !== undefined && v !== null) merged[k] = v;
-  const metas = [before?._meta, update._meta].filter(
-    (m): m is Raw => typeof m === "object" && m !== null,
-  );
-  if (metas.length > 0) {
-    const meta: Raw = {};
-    for (const m of metas)
-      for (const [k, v] of Object.entries(m)) {
-        const was = meta[k];
-        meta[k] =
-          typeof was === "object" && was !== null && typeof v === "object" && v !== null
-            ? { ...was, ...v }
-            : v;
-      }
-    merged._meta = meta;
-  }
+  if (object(before?._meta) && object(update._meta))
+    merged._meta = merge(before._meta, update._meta);
   return merged;
 }
 

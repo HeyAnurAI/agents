@@ -26,17 +26,25 @@ type Rpc = { id?: string | number | null; method?: string; params?: Record<strin
 export class LoopbackMcp {
   readonly #sets = new Map<string, ToolSet>();
   #server: Server | null = null;
+  #starting: Promise<void> | null = null;
   #port = 0;
 
-  async start(): Promise<void> {
-    if (this.#server) return;
+  /** Listening, once this resolves: started by the first to ask. */
+  start(): Promise<void> {
+    this.#starting ??= this.#start().catch((e: unknown) => {
+      this.#starting = null;
+      throw e;
+    });
+    return this.#starting;
+  }
+
+  async #start(): Promise<void> {
     const server = createServer((req, res) => {
       this.#handle(req, res).catch(() => {
         if (!res.headersSent) res.writeHead(500);
         res.end();
       });
     });
-    this.#server = server;
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", resolve);
@@ -44,6 +52,7 @@ export class LoopbackMcp {
     // Its agents keep the app running, not this.
     server.unref();
     this.#port = (server.address() as AddressInfo).port;
+    this.#server = server;
   }
 
   /** Where a session reaches these tools, until `remove`. */
@@ -62,6 +71,7 @@ export class LoopbackMcp {
     this.#server?.close();
     this.#server?.closeAllConnections();
     this.#server = null;
+    this.#starting = null;
   }
 
   async #handle(req: IncomingMessage, res: ServerResponse): Promise<void> {

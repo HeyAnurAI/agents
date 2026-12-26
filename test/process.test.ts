@@ -55,6 +55,35 @@ describe("an agent's process", () => {
   });
 });
 
+describe("signing in", () => {
+  const signIn = JSON.stringify(["login"]);
+
+  it("runs the agent's own command, says its page, and starts the agent again", async () => {
+    const agents = run({ FIXTURE_SIGN_IN: signIn });
+    const urls: string[] = [];
+    const running: boolean[] = [];
+    agents.on((e) => e.type === "status" && running.push(e.running));
+    await agents.signIn("fixture", "own", { onUrl: (u) => urls.push(u) });
+    expect(urls).toEqual(["https://example.com/login?code=1"]);
+    expect(running).toEqual([true, false, true]);
+  });
+
+  it("fails when it does, or is stopped, or the agents are closed", async () => {
+    const failing = run({ FIXTURE_SIGN_IN: signIn, FIXTURE_LOGIN_FAILS: "1" });
+    await expect(failing.signIn("fixture", "own")).rejects.toMatchObject({
+      code: "sign-in-required",
+    });
+    await expect(failing.signIn("fixture", "own", { signal: AbortSignal.abort() })).rejects.toThrow(
+      "The sign-in was stopped.",
+    );
+    const closing = run({ FIXTURE_SIGN_IN: signIn });
+    const late = closing.signIn("fixture", "own");
+    late.catch(() => undefined);
+    await closing.close();
+    await expect(late).rejects.toMatchObject({ code: "closed" });
+  });
+});
+
 describe("finding agents", () => {
   it("says which aren't installed, starting none", async () => {
     const agents = new Agents({

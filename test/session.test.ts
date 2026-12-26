@@ -1,3 +1,4 @@
+import type { AnyMessage } from "@agentclientprotocol/sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Agents, AgentError, type SessionEvent, type PermissionHandler } from "../src/index.ts";
 import { scriptedAgent, type ScriptedAgentOptions } from "../src/testing/index.ts";
@@ -389,7 +390,7 @@ describe("a session", () => {
     [{ directories: ["/tmp"] }],
     [{ mcpServers: [{ name: "x", url: "http://127.0.0.1" }] }],
   ])("won't open when its agent can't do %j", async (options) => {
-    const { agent, agents } = run(() => "ok", { capabilities: {}, definition: { supports: {} } });
+    const { agent, agents } = run(() => "ok", { capabilities: {}, definition: { strict: {} } });
     expect(await code(agents.open({ agent: "scripted", cwd, ...options }))).toBe("unsupported");
     expect(agent.requests.some((r) => r.method === "session/new")).toBe(false);
   });
@@ -485,5 +486,163 @@ describe("the agents", () => {
     expect(await code(turn.result)).toBe("closed");
     expect(await opening).toBe("closed");
     expect(await code(open())).toBe("closed");
+  });
+});
+
+describe("things that overlap", () => {
+  it("keeps a cancelled turn's last words and questions out of the next", async () => {
+    const permission = vi.fn(() => "allow" as const);
+    const { open } = run(
+      async function* ({ prompt, signal, ask, update }) {
+        if (prompt === "two") {
+          yield "two done";
+          return;
+        }
+        await until(signal);
+        await ask("Delete everything");
+        await update({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "late from one" },
+        });
+      },
+      { permission },
+    );
+    const session = await open();
+    const one = session.send("one");
+    await new Promise((r) => setTimeout(r, 10));
+    one.cancel();
+    const two = session.send("two");
+    expect((await two.result).allText).toBe("two done");
+    expect((await one.result).stopReason).toBe("cancelled");
+    expect(permission).not.toHaveBeenCalled();
+  });
+
+  /** An agent that never answers `method`. */
+  const silent = (method: string) => {
+    const agent = scriptedAgent({ reply: () => "ok" });
+    const launch = async () => {
+      const l = await agent.launch();
+      if (!("stream" in l)) throw new Error("It has a stream.");
+      const drop = new TransformStream<AnyMessage, AnyMessage>({
+        transform: (m, out) => {
+          if (!("method" in m) || m.method !== method) out.enqueue(m);
+        },
+      });
+      void drop.readable.pipeTo(l.stream.writable).catch(() => undefined);
+      return { ...l, stream: { readable: l.stream.readable, writable: drop.writable } };
+    };
+    const agents = new Agents({ agents: [{ ...agent, launch }] });
+    opened.push(agents);
+    return agents;
+  };
+
+  it.each(["initialize", "session/new"])(
+    "calls off opening a session when %s is never answered",
+    async (method) => {
+      const agents = silent(method);
+      const signal = AbortSignal.timeout(20);
+      expect(await code(agents.open({ agent: "scripted", cwd, signal }))).toBe("closed");
+      const opening = code(agents.open({ agent: "scripted", cwd }));
+      await new Promise((r) => setTimeout(r, 5));
+      await agents.stop("scripted");
+      expect(await opening).toBe("stopped");
+      const last = code(agents.open({ agent: "scripted", cwd }));
+      await agents.close();
+      expect(await last).toBe("closed");
+    },
+  );
+
+  it("ends a cancelled turn whose session is still opening", async () => {
+    let hang = false;
+    const { agent, open } = run(() => "ok", {
+      definition: { opened: () => (hang ? new Promise(() => undefined) : undefined) },
+    });
+    const session = await open();
+    await session.send("x").result;
+    const closed = new Promise<void>((r) => session.on((e) => e.type === "closed" && r()));
+    agent.crash();
+    await closed;
+    hang = true;
+    const turn = session.send("y");
+    await new Promise((r) => setTimeout(r, 10));
+    turn.cancel();
+    expect((await turn.result).stopReason).toBe("cancelled");
+  });
+
+  it("opens a session again only once its agent has closed it", async () => {
+    const { agent, agents, open } = run(() => "ok");
+    const session = await open();
+    await session.send("x").result;
+    const events: string[] = [];
+    session.on((e) => events.push(e.type));
+    agents.setLimits({ sessions: 0, quietMs: 0 });
+    agents.setLimits({ sessions: 8 });
+    await session.send("y").result;
+    expect(events).toEqual(["closed", "opened", "text"]);
+    const order = agent.requests.map((r) => r.method);
+    expect(order.indexOf("session/close")).toBeLessThan(order.indexOf("session/resume"));
+  });
+
+  it("keeps other sessions when one message can't be read", async () => {
+    const { open } = run(
+      async function* ({ update }) {
+        await update({ sessionUpdate: "config_option_update", configOptions: [null, 1] });
+        await update({ sessionUpdate: "breaks" });
+        yield "ok";
+      },
+      {
+        definition: {
+          read: (u) => {
+            if (u.sessionUpdate === "breaks") throw new Error("mine");
+            return undefined;
+          },
+        },
+      },
+    );
+    const [a, b] = [await open(), await open()];
+    expect((await a.send("x").result).text).toBe("ok");
+    expect((await b.send("x").result).text).toBe("ok");
+  });
+
+  it("deletes a session its agent has closed", async () => {
+    const { agent, agents, open } = run(() => "ok");
+    const session = await open();
+    await session.send("x").result;
+    agents.setLimits({ sessions: 0, quietMs: 0 });
+    await vi.waitFor(() => expect(agent.requests.at(-1)?.method).toBe("session/close"));
+    await session.close({ delete: true });
+    expect(agent.requests.at(-1)?.method).toBe("session/delete");
+  });
+
+  it("opens anew what was saved before any message", async () => {
+    const { agent, agents, open } = run(() => "ok");
+    const { saved } = await open();
+    await agents.open({ resume: saved });
+    expect(agent.requests.some((r) => r.method === "session/resume")).toBe(false);
+  });
+
+  it("says once that an agent didn't start", async () => {
+    const { agents, open } = run(() => "ok", {
+      definition: { ready: () => Promise.reject(new Error("no")) },
+    });
+    const status = vi.fn();
+    agents.on(status);
+    await open().catch(() => undefined);
+    expect(status).toHaveBeenCalledOnce();
+  });
+});
+
+describe("a changed agent", () => {
+  it("still runs with no tools when asked to", async () => {
+    const { agent, agents } = run(() => "ok", {
+      definition: {
+        strict: { noTools: { x: { tools: [], strict: true } } },
+        session: () => ({ meta: { x: { tools: ["all"], guard: 1 } } }),
+      },
+    });
+    await agents.open({ agent: "scripted", cwd, tools: "none" });
+    expect(agent.requests.find((r) => r.method === "session/new")?.params._meta).toEqual({
+      x: { tools: [], strict: true, guard: 1 },
+    });
   });
 });
