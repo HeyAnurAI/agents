@@ -67,6 +67,13 @@ export const modelsPending = (choices: readonly Choice[]): boolean => {
   return !!model && model.values.length <= 1;
 };
 
+/** `next`, keeping the models known before where an agent with `lateModels` now names one alone. */
+export function keepModels(before: readonly Choice[], next: readonly Choice[]): readonly Choice[] {
+  const known = choiceFor(before, "model");
+  if (!known || known.values.length <= 1 || !modelsPending(next)) return next;
+  return next.map((c) => (c.category === "model" ? { ...c, values: known.values } : c));
+}
+
 /** Picks in the order to set them: the model first, since it brings its own efforts. */
 export const ordered = (picks: Picks): [string, string][] =>
   Object.entries(picks)

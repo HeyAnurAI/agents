@@ -5,7 +5,7 @@ import type {
   RequestPermissionRequest,
   RequestPermissionResponse,
 } from "@agentclientprotocol/sdk";
-import { choiceFor, choicesOf, modelsPending, ordered, picked } from "./choices.ts";
+import { choiceFor, choicesOf, keepModels, modelsPending, ordered, picked } from "./choices.ts";
 import type { Connection } from "./connection.ts";
 import { AgentError, agentError, sessionGone } from "./errors.ts";
 import { eventOf, merge, mergeCall, toolOf, usageOf } from "./read.ts";
@@ -472,7 +472,8 @@ export class Session {
   }
 
   #chose(conn: Connection, options: unknown, raw?: Raw): void {
-    this.#choices = choicesOf(options, conn.models);
+    const next = choicesOf(options, conn.models);
+    this.#choices = this.#definition.lateModels ? keepModels(this.#choices, next) : next;
     this.emit({ type: "choices", choices: this.#choices, ...(raw ? { raw } : {}) });
   }
 

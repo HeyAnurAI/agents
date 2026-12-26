@@ -367,6 +367,19 @@ describe("a session", () => {
     expect(session.choices[0]?.values.map((v) => v.value)).toEqual(["new"]);
   });
 
+  it("keeps a list of models when its agent then names one alone", async () => {
+    const { open } = run(
+      async function* ({ update }) {
+        await update({ sessionUpdate: "config_option_update", configOptions: [model(["a"])] });
+        yield "ok";
+      },
+      { configOptions: [model(["a", "b"])], definition: { lateModels: true } },
+    );
+    const session = await open();
+    await session.send("x").result;
+    expect(session.choices[0]?.values.map((v) => v.value)).toEqual(["a", "b"]);
+  });
+
   it("passes on instructions, folders and servers", async () => {
     const { agent, agents } = run(() => "ok");
     await agents.open({
@@ -437,6 +450,36 @@ describe("the agents", () => {
     agents.setLimits({ sessions: 8 });
     expect((await a.send("again").result).text).toBe("again");
     expect(agent.requests.filter((r) => r.method === "session/resume")).toHaveLength(1);
+  });
+
+  it("never close a session with a turn running, or used a moment ago", async () => {
+    const { agents, open } = run(({ prompt, signal }) =>
+      prompt === "hang" ? until(signal) : "ok",
+    );
+    const [busy, recent] = [await open(), await open()];
+    await recent.send("x").result;
+    const turn = busy.send("hang");
+    await new Promise((r) => setTimeout(r, 10));
+    const closed = vi.fn();
+    for (const s of [busy, recent])
+      s.on((e) => {
+        if (e.type === "closed") closed();
+      });
+    agents.setLimits({ sessions: 0, quietMs: 60_000 });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(closed).not.toHaveBeenCalled();
+    agents.setLimits({ quietMs: 0 });
+    await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce());
+    expect(busy.live).toBe(true);
+    turn.cancel();
+  });
+
+  it("close a session idle too long, even under the limit", async () => {
+    const { agents, open } = run(() => "ok");
+    const session = await open();
+    await session.send("x").result;
+    agents.setLimits({ sessions: 8, quietMs: 0, idleMs: 0 });
+    await vi.waitFor(() => expect(session.live).toBe(false));
   });
 
   it("read an agent's choices and leave no session behind", async () => {
