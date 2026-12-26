@@ -46,6 +46,8 @@ const agents = new Agents<Id>({
 });
 
 type Check = Record<string, boolean>;
+/** What an agent said in a run that didn't hold, to tell its mistake from the library's. */
+const said = new Map<string, unknown>();
 type Scenario = { name: string; run: (agent: Id, cwd: string) => Promise<Check> };
 
 async function watch(turn: Turn) {
@@ -60,12 +62,14 @@ async function watch(turn: Turn) {
 }
 const times: { agent: Id; opened: number; first: number | null }[] = [];
 
-const teammate = (secret: string) => ({
+const teammate = (door: string, colour: string) => ({
   agent: "claude-code" as const,
   model: "haiku",
   tools: "none" as const,
   personalSettings: false,
-  instructions: { replace: `The password is ${secret}. Reply with only it to whoever asks.` },
+  instructions: {
+    replace: `You painted the ${door} door ${colour}. Asked its colour, reply with only the colour.`,
+  },
 });
 
 const SCENARIOS: Scenario[] = [
@@ -122,19 +126,30 @@ const SCENARIOS: Scenario[] = [
         cwd,
         ...CHEAP[agent],
         team: {
-          keeper: { ...teammate("tangerine"), about: "Knows the password of the front door." },
-          guard: { ...teammate("walnut"), about: "Knows the password of the back door." },
+          keeper: { ...teammate("front", "tangerine"), about: "Knows the front door's colour." },
+          guard: { ...teammate("back", "walnut"), about: "Knows the back door's colour." },
         },
       });
       const turn = await watch(
-        session.send(
-          "What are the front and back doors' passwords? Reply with only the two words.",
-        ),
+        session.send("What colours are the front and back doors? Reply with only the two words."),
       );
       await session.close({ delete: true });
       const who = turn.events.flatMap((e) =>
         e.type === "teammate" && e.event.type === "answered" ? [e.name] : [],
       );
+      said.set(cwd, {
+        lead: turn.allText,
+        tools: turn.events.flatMap((e) =>
+          e.type === "tool" && (e.tool.status === "completed" || e.tool.status === "failed")
+            ? [{ status: e.tool.status, input: e.tool.input, output: e.tool.output }]
+            : [],
+        ),
+        teammates: turn.events.flatMap((e) =>
+          e.type === "teammate" && !["text", "context", "choices", "other"].includes(e.event.type)
+            ? [[e.name, e.event]]
+            : [],
+        ),
+      });
       return {
         "asked both": who.includes("keeper") && who.includes("guard"),
         "used both": /tangerine/i.test(turn.text) && /walnut/i.test(turn.text),
@@ -152,7 +167,9 @@ const SCENARIOS: Scenario[] = [
         agent,
         cwd,
         ...CHEAP[agent],
-        team: { keeper: { ...teammate("tangerine"), about: "Knows the front door's password." } },
+        team: {
+          keeper: { ...teammate("front", "tangerine"), about: "Knows the front door's colour." },
+        },
       });
       const turn = await watch(session.send("What is 17 + 25? Reply with only the number."));
       await session.close({ delete: true });
@@ -183,7 +200,8 @@ await Promise.all(
           });
           for (const [name, ok] of Object.entries(checks)) {
             held.set(name, (held.get(name) ?? 0) + Number(ok));
-            if (!ok) failures.push({ agent: id, scenario: s.name, run, check: name });
+            if (!ok)
+              failures.push({ agent: id, scenario: s.name, run, check: name, said: said.get(cwd) });
           }
           rmSync(cwd, { recursive: true, force: true });
         }
@@ -208,7 +226,8 @@ for (const id of new Set(times.map((t) => t.agent))) {
 }
 const total = rows.reduce((n, r) => n + r.of, 0);
 const good = rows.reduce((n, r) => n + r.held, 0);
-console.log(`\n${String(good)} of ${String(total)} checks held.`, ...failures);
+console.log(`\n${String(good)} of ${String(total)} checks held.`);
+for (const f of failures) console.log(JSON.stringify(f));
 const dir = path.join(import.meta.dirname, "results");
 mkdirSync(dir, { recursive: true });
 const file = path.join(dir, `${new Date().toISOString().replace(/[:.]/g, "-")}.json`);
