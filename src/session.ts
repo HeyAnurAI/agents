@@ -97,7 +97,11 @@ export class Session {
     this.used = more.id !== null;
     this.agent = definition.id;
     this.cwd = options.cwd;
-    this.#picks = { model: options.model, effort: options.effort, mode: options.mode };
+    this.#picks = {
+      model: options.model,
+      effort: options.effort,
+      mode: options.tools === "read" ? definition.strict?.readOnly?.mode : options.mode,
+    };
   }
 
   /** The agent's own ID for it. */
@@ -190,6 +194,11 @@ export class Session {
   /** Change its model, effort, mode or another of its choices, now and whenever it reopens. */
   async set(picks: Picks): Promise<void> {
     if (this.#closed) throw this.#closedError();
+    if (
+      this.#options.tools === "read" &&
+      Object.keys(picks).some((p) => choiceFor(this.#choices, p)?.category === "mode")
+    )
+      throw new AgentError("unsupported", "A session that only reads keeps its mode.");
     if (this.#options.thinking === "off" && picks.model !== undefined)
       throw new AgentError(
         "unsupported",
@@ -391,6 +400,10 @@ export class Session {
     const cant = (what: string): AgentError =>
       new AgentError("unsupported", `${name} can't ${what}.`);
     const noTools = setup.tools === "none";
+    const readOnly = setup.tools === "read";
+    if (readOnly && !strict?.readOnly) throw cant("promise to only read files in its folder");
+    if (readOnly && setup.mode !== undefined)
+      throw cant("have its mode picked while it only reads");
     const noPersonal = setup.personalSettings === false;
     if (noTools && !strict?.noTools) throw cant("promise to run with no tools");
     if (noPersonal && !strict?.noPersonalSettings)
@@ -423,6 +436,7 @@ export class Session {
     // Over the definition's own, so that an app changing `session` can't lose them.
     let meta = own.meta ?? {};
     if (noTools) meta = merge(meta, strict?.noTools ?? {});
+    if (readOnly) meta = merge(meta, strict?.readOnly?.meta ?? {});
     if (noPersonal) meta = merge(meta, strict?.noPersonalSettings ?? {});
     if (noSaving) meta = merge(meta, strict?.noSaving ?? {});
     meta = merge(meta, noThinking);
@@ -457,7 +471,9 @@ export class Session {
     else
       for (const [name, value] of picks)
         await this.#apply(conn, { [name]: value }).catch((e: unknown) => {
-          if (agentError(e).code !== "unsupported") throw e;
+          // The mode is what holds one that only reads: without it, it stays shut.
+          const held = this.#options.tools === "read" && name === "mode";
+          if (held || agentError(e).code !== "unsupported") throw e;
           this.emit({ type: "notice", message: agentError(e).message });
         });
   }
@@ -560,6 +576,8 @@ export class Session {
     // Asking a teammate is this library's own doing, by a server only this session was told of.
     const server = this.#definition.serverOf?.(mergeCall(call, { _meta: raw._meta }));
     if (this.team && server === this.team.server.name) return select(first("allow_once"));
+    // One that only reads asks to do more than that: no one can say yes, only to an MCP server's tool.
+    if (this.#options.tools === "read" && !server) return reject();
     if (!this.#permission) return reject();
 
     const over = new Promise<"cancel">((resolve) => {

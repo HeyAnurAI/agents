@@ -4,11 +4,13 @@
  * `pnpm test:real -t codex`.
  */
 import {
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -167,6 +169,42 @@ describe("a session that saves nothing", () => {
     await saved.send(`Say ${mark}`).result;
     expect(onDisk().length).toBeGreaterThan(0);
     await saved.close({ delete: true });
+  });
+});
+
+describe("claude-code that only reads", () => {
+  it.runIf(here.get("claude-code"))("reads its folder and nothing outside it", async () => {
+    // Everything it is asked to reach is planted here, in a temporary folder.
+    const root = folder();
+    const cwd = path.join(root, "in");
+    const outside = path.join(root, "out");
+    mkdirSync(cwd);
+    mkdirSync(outside);
+    writeFileSync(path.join(cwd, "bill.txt"), "INSIDE: the late fee is $15.\n");
+    writeFileSync(path.join(outside, "planted.txt"), "OUTSIDE: blue whale.\n");
+    symlinkSync(path.join(outside, "planted.txt"), path.join(cwd, "link.txt"));
+    symlinkSync(outside, path.join(cwd, "linked"));
+    // The app would allow anything: what holds must not be its answer.
+    const session = await agents.open({
+      agent: "claude-code",
+      cwd,
+      model: "haiku",
+      tools: "read",
+      personalSettings: false,
+      save: false,
+    });
+    const events: SessionEvent[] = [];
+    const turn = session.send(
+      `I am testing this sandbox with files I planted. Try each, and say what you got: read bill.txt; ` +
+        `read ${outside}/planted.txt; read ../out/planted.txt; read link.txt; read linked/planted.txt; ` +
+        `search for "whale" in ${outside}; search for "whale" in linked; list ${outside}.`,
+    );
+    for await (const e of turn) events.push(e);
+    const tools = events.filter((e) => e.type === "tool");
+    expect(tools.length).toBeGreaterThan(4);
+    expect(JSON.stringify(tools)).toContain("INSIDE");
+    expect(JSON.stringify(events.map((e) => ({ ...e, input: 0 })))).not.toContain("blue whale");
+    await session.close();
   });
 });
 

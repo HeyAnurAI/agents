@@ -134,10 +134,12 @@ export type SessionOptions = {
   /** Added to the agent's own instructions, or in place of them. */
   instructions?: string | { replace: string };
   /**
-   * "none" runs the agent with no tools of its own, only those in `mcpServers`. An agent
+   * "none" runs the agent with no tools of its own, only those in `mcpServers`. "read" lets it
+   * read and search files in `cwd` and `directories`, and nothing outside them: no writing, no
+   * commands, no web, and what it asks permission for with its own tools is refused. An agent
    * that can't promise it fails to open, with `unsupported`.
    */
-  tools?: "agent" | "none";
+  tools?: "agent" | "read" | "none";
   /** False leaves out the person's own settings, instruction files, plugins and MCP servers. */
   personalSettings?: boolean;
   /**
@@ -226,11 +228,13 @@ export type AgentDefinition<Id extends string = string> = {
   /** The MCP server a tool call goes to, from fields the model can't write. */
   serverOf?: (call: Raw) => string | null;
   /**
-   * The `_meta` that holds it to `tools: "none"`, `personalSettings: false` and `save: false`.
+   * The `_meta` that holds it to `tools: "none"` or `"read"`, `personalSettings: false` and `save: false`.
    * Sent over whatever `session` gives; without one, a session asking for it is refused.
    */
   strict?: {
     noTools?: Raw;
+    /** For `tools: "read"`, with the mode it must stay in. */
+    readOnly?: { meta: Raw; mode: string };
     noPersonalSettings?: Raw;
     noSaving?: Raw;
     /** For `thinking: "off"`, by the session's model: null where that one can't. */

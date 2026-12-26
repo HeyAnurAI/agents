@@ -1,6 +1,12 @@
 import type { AnyMessage } from "@agentclientprotocol/sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Agents, AgentError, type SessionEvent, type PermissionHandler } from "../src/index.ts";
+import {
+  Agents,
+  AgentError,
+  type PermissionHandler,
+  type Raw,
+  type SessionEvent,
+} from "../src/index.ts";
 import { scriptedAgent, type ScriptedAgentOptions } from "../src/testing/index.ts";
 
 const cwd = process.cwd();
@@ -457,6 +463,7 @@ describe("a session", () => {
 
   it.each([
     [{ tools: "none" as const }],
+    [{ tools: "read" as const }],
     [{ personalSettings: false }],
     [{ save: false }],
     [{ thinking: "off" as const, model: "x" }],
@@ -771,6 +778,61 @@ describe("a session that saves nothing", () => {
     agent.crash();
     await closed;
     expect(await code(session.send("y").result)).toBe("resume-failed");
+  });
+});
+
+describe("a session that only reads", () => {
+  const modes = [
+    {
+      id: "m",
+      name: "Mode",
+      category: "mode",
+      type: "select",
+      currentValue: "auto",
+      options: ["auto", "ask"].map((value) => ({ value, name: value })),
+    },
+  ];
+  const definition = {
+    strict: { readOnly: { meta: { x: { confined: true } }, mode: "ask" } },
+    serverOf: (c: Raw) => (c._meta as { server?: string } | undefined)?.server ?? null,
+  };
+  const reads = { agent: "scripted", cwd, tools: "read" } as const;
+
+  it("is confined, and kept in the mode that asks", async () => {
+    const { agent, agents } = run(() => "ok", { configOptions: modes, definition });
+    const session = await agents.open(reads);
+    expect(agent.requests.find((r) => r.method === "session/new")?.params._meta).toEqual({
+      x: { confined: true },
+    });
+    expect(session.choices[0]?.current).toBe("ask");
+    await expect(session.set({ mode: "auto" })).rejects.toMatchObject({ code: "unsupported" });
+    await expect(session.set({ m: "auto" })).rejects.toMatchObject({ code: "unsupported" });
+    expect(await code(agents.open({ ...reads, mode: "auto" }))).toBe("unsupported");
+  });
+
+  it("never opens without that mode, at first or again", async () => {
+    const { agents } = run(() => "ok", { definition });
+    expect(await code(agents.open(reads))).toBe("unsupported");
+    const config = structuredClone(modes);
+    const later = run(() => "ok", { configOptions: config, definition });
+    const session = await later.agents.open(reads);
+    await session.send("x").result;
+    const closed = new Promise<void>((r) => session.on((e) => e.type === "closed" && r()));
+    later.agent.crash();
+    await closed;
+    config.length = 0;
+    expect(await code(session.send("y").result)).toBe("unsupported");
+  });
+
+  it("is refused what it asks for, whatever the app would say, but for a server's tools", async () => {
+    const permission = vi.fn(() => "allow" as const);
+    const { agents } = run(
+      async ({ ask }) =>
+        [await ask("Read /etc/x"), await ask("db", { _meta: { server: "db" } })].join(),
+      { configOptions: modes, definition, permission },
+    );
+    expect((await (await agents.open(reads)).send("x").result).text).toBe("false,true");
+    expect(permission).toHaveBeenCalledOnce();
   });
 });
 
