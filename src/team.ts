@@ -126,7 +126,8 @@ export class Team {
   /** Every teammate with a session, to continue with the lead's. */
   saved(): SavedSession["team"] | undefined {
     const all = { ...this.earlier };
-    for (const [name, s] of this.#sessions) all[name] = { agent: s.agent, id: s.id, cwd: s.cwd };
+    for (const [name, s] of this.#sessions)
+      if (s.keeps) all[name] = { agent: s.agent, id: s.id, cwd: s.cwd };
     return Object.keys(all).length > 0 ? all : undefined;
   }
 

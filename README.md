@@ -132,19 +132,38 @@ await agents.open({
 
 ### An agent that only talks
 
-For a voice or phone agent, with no tools and nothing of the person's own setup:
+For a voice or phone agent: no tools, nothing of the person's own setup, nothing kept, and quick to
+answer.
 
 ```ts
 const session = await agents.open({
   agent: "claude-code",
   tools: "none",
   personalSettings: false,
+  save: false,
+  model: "claude-haiku-4-5-20251001",
+  thinking: "off",
   instructions: { replace: "You are on a phone call. Answer in one sentence." },
 });
 ```
 
-Claude Code is the one built-in agent that can promise this today. With
-[`@heyanurai/voice`](https://github.com/HeyAnurAI/voice), it is a voice agent:
+| Option                    | What it promises                                                             | Built-in agents that can  |
+| ------------------------- | ---------------------------------------------------------------------------- | ------------------------- |
+| `tools: "none"`           | No tools but those in `mcpServers`                                           | Claude Code               |
+| `personalSettings: false` | None of the person's settings, instruction files, plugins or MCP servers     | Claude Code               |
+| `save: false`             | The agent writes nothing of the conversation to disk, so it can't be resumed | Claude Code, Codex        |
+| `thinking: "off"`         | It answers without thinking first                                            | Claude Code, on Haiku 4.5 |
+
+An agent that can't promise one fails to open, with `unsupported`.
+
+- **Without `save: false`, the agent keeps the whole conversation on disk**, as Claude Code does in
+  `~/.claude/projects`. Either way, what is said goes to the agent's maker, as with any use of it.
+- **Haiku 4.5 without thinking starts to answer sooner than Haiku 5.5**, which can't be stopped from
+  thinking: about 0.5 s against 0.7 to 1.1 s, over 30 messages each on one Mac.
+- **Claude Code tells the model the person's email address, folder and system, whatever you set.**
+  Instruct an agent that talks to strangers never to say them, and check what it says.
+
+With [`@heyanurai/voice`](https://github.com/HeyAnurAI/voice), it is a voice agent:
 
 ```ts
 import { serve } from "@heyanurai/voice/node";

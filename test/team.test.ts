@@ -203,6 +203,24 @@ describe("a team", () => {
     expect(h.requests.map((r) => r.method)).toContain("session/resume");
   });
 
+  it("saves nothing either when its lead doesn't", async () => {
+    const { h, agents, members } = team(
+      (t) => call(t, "ask_teammate", { name: "bob", task: "a" }),
+      () => "ok",
+    );
+    h.strict = { noSaving: { kept: false } };
+    const lead = await agents.open({
+      agent: "lead",
+      cwd: process.cwd(),
+      team: members,
+      save: false,
+    });
+    await lead.send("Go").result;
+    expect(h.requests.find((r) => r.method === "session/new")?.params._meta).toEqual({
+      kept: false,
+    });
+  });
+
   it("says so when the agent never looked for it", async () => {
     const { open } = team(
       () => "alone",

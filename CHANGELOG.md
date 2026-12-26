@@ -5,6 +5,13 @@ before 1.0, a minor release may change the interface, and says how here.
 
 ## Unreleased
 
+### Added
+
+- `open({ save: false })` keeps a session out of its agent's history: nothing of it is written to
+  disk, and it can't be resumed. Claude Code and Codex. Its team saves nothing either.
+- `open({ thinking: "off" })` has Claude Code answer without thinking first, on Haiku 4.5.
+- The README says what an agent keeps on disk, and what Claude Code tells the model about the person.
+
 ## 0.1.1 (2026-12-26)
 
 ### Fixed

@@ -140,6 +140,18 @@ export type SessionOptions = {
   tools?: "agent" | "none";
   /** False leaves out the person's own settings, instruction files, plugins and MCP servers. */
   personalSettings?: boolean;
+  /**
+   * False keeps the conversation out of the agent's own history: nothing of it is written to
+   * disk, so it can't be resumed. Its teammates' neither. An agent that can't promise it fails
+   * to open, with `unsupported`.
+   */
+  save?: boolean;
+  /**
+   * "off" has the agent answer without thinking first, so its first words come sooner. It takes
+   * a `model` that can: with another, or an agent that can't promise it, the session fails to
+   * open, with `unsupported`. The model can't be changed after.
+   */
+  thinking?: "off";
   mcpServers?: readonly McpServer[];
   model?: string;
   effort?: string;
@@ -214,10 +226,16 @@ export type AgentDefinition<Id extends string = string> = {
   /** The MCP server a tool call goes to, from fields the model can't write. */
   serverOf?: (call: Raw) => string | null;
   /**
-   * The `_meta` that holds it to `tools: "none"` and to `personalSettings: false`. Sent over
-   * whatever `session` gives; without one, a session asking for it is refused.
+   * The `_meta` that holds it to `tools: "none"`, `personalSettings: false` and `save: false`.
+   * Sent over whatever `session` gives; without one, a session asking for it is refused.
    */
-  strict?: { noTools?: Raw; noPersonalSettings?: Raw };
+  strict?: {
+    noTools?: Raw;
+    noPersonalSettings?: Raw;
+    noSaving?: Raw;
+    /** For `thinking: "off"`, by the session's model: null where that one can't. */
+    noThinking?: (setup: SessionSetup) => Raw | null;
+  };
 };
 
 export type AgentInfo<Id extends string = string> = {

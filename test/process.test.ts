@@ -109,6 +109,19 @@ describe("finding agents", () => {
   });
 });
 
+describe("Claude Code without thinking", () => {
+  it("is promised only on a model that can, which it starts on", () => {
+    const off = (model?: string) =>
+      claudeCode().strict?.noThinking?.({ cwd: "/", resumed: false, ...(model ? { model } : {}) });
+    expect(off("claude-haiku-4-5-20251001")).toEqual({
+      claudeCode: {
+        options: { model: "claude-haiku-4-5-20251001", thinking: { type: "disabled" } },
+      },
+    });
+    expect([off("haiku"), off("opus"), off()]).toEqual([null, null, null]);
+  });
+});
+
 describe("the MCP server a call goes to", () => {
   it("is read from what the adapter says, never from a title or a command's input", () => {
     const claude = claudeCode().serverOf;

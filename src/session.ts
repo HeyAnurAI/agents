@@ -103,8 +103,10 @@ export class Session {
     return this.#id ?? "";
   }
 
-  /** What to store to continue it later, with `open({ resume })`. */
+  /** What to store to continue it later, with `open({ resume })`. Throws for one opened with `save: false`. */
   get saved(): SavedSession {
+    if (!this.keeps)
+      throw new AgentError("unsupported", "This session isn't saved, so it can't be resumed.");
     const team = this.team?.saved();
     return {
       agent: this.agent,
@@ -135,8 +137,14 @@ export class Session {
     return this.#conn !== null;
   }
 
+  /** Whether its agent keeps it, to continue later. @internal */
+  get keeps(): boolean {
+    return this.#options.save !== false;
+  }
+
   /** Whether its agent can open it again once closed. @internal */
   get resumable(): boolean {
+    if (!this.keeps) return false;
     const c = this.#conn?.capabilities;
     return this.used && (!!c?.loadSession || !!c?.sessionCapabilities?.resume);
   }
@@ -168,6 +176,11 @@ export class Session {
   /** Change its model, effort, mode or another of its choices, now and whenever it reopens. */
   async set(picks: Picks): Promise<void> {
     if (this.#closed) throw this.#closedError();
+    if (this.#options.thinking === "off" && picks.model !== undefined)
+      throw new AgentError(
+        "unsupported",
+        "A session without thinking keeps its model: open another one.",
+      );
     if (this.#conn) await this.#apply(this.#conn, picks);
     this.#picks = { ...this.#picks, ...picks };
   }
@@ -190,7 +203,7 @@ export class Session {
       const left = this.#leave(conn, remove);
       this.emit({ type: "closed", reason: "app" });
       await left;
-    } else if (remove && this.used) {
+    } else if (remove && this.used && this.keeps) {
       // Closed for being idle, or with its agent, which still has it.
       const sessionId = this.id;
       const again = await this.#host.connection(this.agent).catch(() => null);
@@ -329,6 +342,11 @@ export class Session {
     sink: Parameters<Connection["claim"]>[1],
   ): Promise<{ configOptions?: unknown } | null> {
     // `resume` opens it as it was; `load` also says its whole history again, which is left out.
+    if (!this.keeps)
+      throw new AgentError(
+        "resume-failed",
+        `${this.#definition.name} lost this session, and nothing of it was saved to continue from.`,
+      );
     const can = conn.capabilities;
     const method = can.sessionCapabilities?.resume
       ? "session/resume"
@@ -363,6 +381,15 @@ export class Session {
     if (noTools && !strict?.noTools) throw cant("promise to run with no tools");
     if (noPersonal && !strict?.noPersonalSettings)
       throw cant("leave out the person's own settings");
+    const noSaving = setup.save === false;
+    if (noSaving && !strict?.noSaving) throw cant("promise to save nothing");
+    const noThinking = setup.thinking === "off" ? (strict?.noThinking?.(setup) ?? null) : {};
+    if (!noThinking)
+      throw cant(
+        setup.model
+          ? `turn off thinking on "${setup.model}"`
+          : "turn off thinking on its own model",
+      );
     const servers = [...(setup.mcpServers ?? []), ...(this.team ? [this.team.server] : [])];
     if (servers.some((s) => "url" in s) && !conn.capabilities.mcpCapabilities?.http)
       throw cant(this.team ? "have a team: it can't reach tools by URL" : "reach tools by URL");
@@ -383,6 +410,8 @@ export class Session {
     let meta = own.meta ?? {};
     if (noTools) meta = merge(meta, strict?.noTools ?? {});
     if (noPersonal) meta = merge(meta, strict?.noPersonalSettings ?? {});
+    if (noSaving) meta = merge(meta, strict?.noSaving ?? {});
+    meta = merge(meta, noThinking);
     return {
       cwd: this.cwd,
       mcpServers: servers.map(acpServer),

@@ -82,6 +82,8 @@ export class Agents<Id extends string = string> {
     const agent = options.agent ?? saved?.agent ?? "";
     const given = typeof options.resume === "string" ? options.resume : null;
     const id = saved ? (saved.unused ? null : saved.id) : given;
+    if (id !== null && options.save === false)
+      throw new AgentError("unsupported", "A session to resume is saved already: open a new one.");
     if (saved && saved.agent !== agent)
       throw new AgentError("resume-failed", `That session is ${saved.agent}'s, not ${agent}'s.`);
     const cwd = absolute(options.cwd ?? saved?.cwd ?? process.cwd());
@@ -98,7 +100,12 @@ export class Agents<Id extends string = string> {
         async (name, member, resume) => {
           const teammate = this.#session(
             member.agent,
-            { ...member, cwd: absolute(member.cwd ?? cwd) },
+            {
+              ...member,
+              cwd: absolute(member.cwd ?? cwd),
+              // What a lead that saves nothing asks of a teammate is part of it.
+              ...(options.save === false ? { save: false } : {}),
+            },
             resume,
             name,
             permission,

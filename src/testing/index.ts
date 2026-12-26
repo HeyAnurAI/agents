@@ -198,7 +198,7 @@ export function scriptedAgent<const Id extends string = "scripted">(
     id: (options.id ?? "scripted") as Id,
     name: options.name ?? "Scripted",
     launch,
-    strict: { noTools: {}, noPersonalSettings: {} },
+    strict: { noTools: {}, noPersonalSettings: {}, noSaving: {}, noThinking: () => ({}) },
     ...options.definition,
     requests,
     crash: () => {
