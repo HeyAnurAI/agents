@@ -5,6 +5,8 @@ before 1.0, a minor release may change the interface, and says how here.
 
 ## Unreleased
 
+## 0.3.0 (2027-01-02)
+
 ### Added
 
 - The commands and skills an agent offers: `session.commands`, a `commands` event when they change, and

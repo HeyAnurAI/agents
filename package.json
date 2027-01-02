@@ -1,6 +1,6 @@
 {
   "name": "@heyanurai/agents",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "Run the coding agents people already have (Claude Code, Codex, Kiro, Grok, Copilot, OpenCode, Gemini) through one TypeScript interface, and let them work together. Built on the Agent Client Protocol.",
   "keywords": [
