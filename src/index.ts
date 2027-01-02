@@ -19,4 +19,7 @@ export {
   type AdapterOptions,
   type BuiltinOptions,
 } from "./builtin.ts";
+export { adapterFile, adapters } from "./adapters.ts";
 export type * from "./types.ts";
+/** The protocol's own types, for reading what an event or a request carries as `raw`. */
+export type * as acp from "@agentclientprotocol/sdk";

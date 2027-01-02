@@ -49,15 +49,10 @@ Claude Code and Codex each need one more package: see [Agents](#agents).
 | Google Antigravity  | `antigravity()` | Not yet                 |
 | Any that speaks ACP | `acpAgent()`    |                         |
 
-Claude Code and Codex speak ACP through an adapter, a package you install beside this one:
-
-```sh
-npm install @agentclientprotocol/claude-agent-acp   # Claude Code
-npm install @agentclientprotocol/codex-acp          # Codex
-```
-
-Each brings a copy of its agent (over 300 MB) that this library doesn't use: it runs the person's
-own. In a packaged app, leave that copy out.
+Claude Code and Codex speak ACP through an adapter, which comes with this package, in the version
+it was tested with. Claude Code's brings a copy of Claude Code (over 300 MB) that this library
+doesn't use: it runs the person's own. To install without that copy, use `npm install
+--omit=optional`, and leave it out of a packaged app.
 
 `await agents.list()` says which agents can run here, their versions, and why the others can't.
 
@@ -300,7 +295,11 @@ The parts are described in [`src/types.ts`](https://github.com/HeyAnurAI/agents/
 ## In a packaged app
 
 - **Electron:** use it in the main process or a utility process. The adapters run with Electron as
-  Node. When they aren't in `node_modules`, say where: `claudeCode({ adapter: "/path/to/index.js" })`.
+  Node.
+- **Bundled into one file:** the adapters are programs of their own, so copy them in when you build.
+  `adapterFile("codex")` is one file as it is; `adapterFile("claude-code")` imports packages beside
+  it, so bundle it. Then say where they are: `claudeCode({ adapter: "/path/to/claude-code.js" })`.
+  `adapters` has the version of each.
 - **PATH:** an app opened from the Dock doesn't have a terminal's PATH, so the library reads it once
   from the person's login shell.
 - **Bun:** the adapters run with Bun when your app does.

@@ -185,6 +185,9 @@ importers:
 
   .:
     dependencies:
+      '@agentclientprotocol/claude-agent-acp':
+        specifier: 0.120.1
+        version: 0.120.1(@anthropic-ai/sdk@1.25.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))
       '@agentclientprotocol/sdk':
         specifier: 2.16.1
         version: 2.16.1(zod@4.6.7)
@@ -195,9 +198,6 @@ importers:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
-      '@agentclientprotocol/claude-agent-acp':
-        specifier: 0.120.1
-        version: 0.120.1(@anthropic-ai/sdk@1.25.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))
       '@agentclientprotocol/codex-acp':
         specifier: 2.18.0
         version: 2.18.0
