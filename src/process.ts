@@ -1,6 +1,6 @@
 /** Starting and ending an agent's process. */
 import { execFile, type ChildProcess } from "node:child_process";
-import spawn from "cross-spawn";
+import { spawn } from "cross-spawn";
 
 /**
  * What a Claude Code session leaves in the environment of the programs it runs. An agent
@@ -51,7 +51,7 @@ export const start = (
     env: childEnv(env),
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
-  }) as AgentProcess;
+  });
 
 /** End a process: its input closed and asked to stop, then made to if it hasn't. */
 export function end(child: ChildProcess, waitMs = 3000): Promise<void> {

@@ -323,7 +323,7 @@ const agents = new Agents({ agents: [agent] });
 
 ## Requirements
 
-In TypeScript, `@types/node` too. Node 22 or newer, or Electron or Bun of the same age. It doesn't run in a browser. The tests run on
+In TypeScript, `@types/node` too. Node 22.13 or newer, or Electron or Bun of the same age. It doesn't run in a browser. The tests run on
 macOS, Linux and Windows; real agents have been tried on macOS only.
 
 ## License
