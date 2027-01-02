@@ -1,8 +1,6 @@
 /** The agents this library knows, each the person's own install and sign-in. */
-import { createRequire } from "node:module";
 import path from "node:path";
-import { readFileSync } from "node:fs";
-import { AgentError } from "./errors.ts";
+import { adapterFile, type adapters } from "./adapters.ts";
 import { installed } from "./find.ts";
 import type { AgentDefinition, Command, Raw, SessionEvent } from "./types.ts";
 
@@ -14,7 +12,7 @@ export type BuiltinOptions = {
 };
 
 export type AdapterOptions = BuiltinOptions & {
-  /** The adapter's script, when it isn't in node_modules, as in a packaged app. */
+  /** The adapter's script, when it isn't beside this library, as in a bundled app (`adapterFile`). */
   adapter?: string;
   /** What runs that script. This process's own Node, Electron or Bun when left out. */
   node?: { command: string; env?: Record<string, string> };
@@ -74,40 +72,19 @@ function thisNode(): NonNullable<AdapterOptions["node"]> {
   return { command: process.execPath, env };
 }
 
-const require = createRequire(import.meta.url);
-
-/** An adapter package's program, or how to install it. */
-function adapterScript(name: string, agent: string): string {
-  try {
-    const at = require.resolve(`${name}/package.json`);
-    const { bin } = JSON.parse(readFileSync(at, "utf8")) as {
-      bin: string | Record<string, string>;
-    };
-    const script = typeof bin === "string" ? bin : Object.values(bin)[0];
-    if (script) return path.join(path.dirname(at), script);
-  } catch {
-    // Not installed: said below.
-  }
-  throw new AgentError(
-    "adapter-missing",
-    `${agent} needs the package ${name}. Install it beside @heyanurai/agents.`,
-  );
-}
-
 /** An agent reached through an npm package that speaks ACP for it, run on the person's own install. */
-function adapted<Id extends string>(
+function adapted<Id extends keyof typeof adapters>(
   agent: {
     id: Id;
     name: string;
     program: string;
     minVersion: string;
-    adapter: string;
     variable: string;
   },
   options: AdapterOptions,
 ): Pick<AgentDefinition<Id>, "id" | "name" | "find" | "launch"> {
   const find = () => installed({ ...agent, executable: options.executable });
-  const script = () => options.adapter ?? adapterScript(agent.adapter, agent.name);
+  const script = () => options.adapter ?? adapterFile(agent.id);
   return {
     id: agent.id,
     name: agent.name,
@@ -147,7 +124,6 @@ export function claudeCode(options: AdapterOptions = {}): AgentDefinition<"claud
         name: "Claude Code",
         program: "claude",
         minVersion: "2.1.327",
-        adapter: "@agentclientprotocol/claude-agent-acp",
         variable: "CLAUDE_CODE_EXECUTABLE",
       },
       options,
@@ -205,7 +181,6 @@ export function codex(options: AdapterOptions = {}): AgentDefinition<"codex"> {
         name: "Codex",
         program: "codex",
         minVersion: "0.166.0",
-        adapter: "@agentclientprotocol/codex-acp",
         variable: "CODEX_PATH",
       },
       options,

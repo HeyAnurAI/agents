@@ -5,6 +5,17 @@ before 1.0, a minor release may change the interface, and says how here.
 
 ## Unreleased
 
+### Changed
+
+- **The adapters for Claude Code and Codex come with this package**, in the versions it was tested
+  with. Take `@agentclientprotocol/claude-agent-acp` and `@agentclientprotocol/codex-acp` out of your
+  own dependencies, unless you use them yourself.
+
+### Added
+
+- `adapterFile("codex")` and `adapters`, for an app that is bundled into one file.
+- The protocol's own types, as `acp`, for reading what comes as `raw`.
+
 ## 0.4.0 (2027-01-02)
 
 ### Changed
