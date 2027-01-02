@@ -10,6 +10,7 @@ import type {
   AgentsEvent,
   Auth,
   Choice,
+  Command,
   Limits,
   OpenOptions,
   PermissionHandler,
@@ -142,6 +143,25 @@ export class Agents<Id extends string = string> {
       return session.choices;
     } finally {
       // The answer needn't wait for the agent to put it away.
+      void session.close({ delete: true });
+    }
+  }
+
+  /**
+   * The commands and skills an agent offers in a folder, before any session: for a menu.
+   * Starts the agent; sends it nothing. Empty for an agent that lists none.
+   */
+  async commands(agent: Id, options: { cwd?: string } = {}): Promise<readonly Command[]> {
+    const session = this.#session(
+      agent,
+      { cwd: absolute(options.cwd ?? process.cwd()) },
+      null,
+      null,
+    );
+    try {
+      await this.#start(session);
+      return await session.allCommands();
+    } finally {
       void session.close({ delete: true });
     }
   }

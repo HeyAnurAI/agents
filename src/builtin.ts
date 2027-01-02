@@ -4,7 +4,7 @@ import path from "node:path";
 import { readFileSync } from "node:fs";
 import { AgentError } from "./errors.ts";
 import { installed } from "./find.ts";
-import type { AgentDefinition, Raw, SessionEvent } from "./types.ts";
+import type { AgentDefinition, Command, Raw, SessionEvent } from "./types.ts";
 
 export type BuiltinOptions = {
   /** The agent's program, when it isn't to be looked for. */
@@ -182,6 +182,13 @@ export function claudeCode(options: AdapterOptions = {}): AgentDefinition<"claud
           ? { claudeCode: { options: { model, thinking: { type: "disabled" } } } }
           : null,
     },
+    // What the person or a project added ends with where it is from: "Reviews a plan (project)".
+    readCommand: (c) => {
+      const said = /^(.*?)\s*\((user|project|local|plugin|claude\.ai sync)\)$/s.exec(
+        c.description ?? "",
+      );
+      return said ? { ...c, description: said[1] || null, from: said[2] ?? null } : c;
+    },
     serverOf: (call) => {
       const name = metaOf(call, "claudeCode")?.toolName;
       return typeof name === "string" ? (/^mcp__(.+?)__/.exec(name)?.[1] ?? null) : null;
@@ -204,6 +211,11 @@ export function codex(options: AdapterOptions = {}): AgentDefinition<"codex"> {
       options,
     ),
     strict: { noSaving: { codex: { ephemeral: true } } },
+    // Its skills are listed beside its commands, and run with a dollar sign: "$pdf".
+    readCommand: (c) =>
+      c.name.startsWith("$")
+        ? { ...c, name: c.name.slice(1), invoke: c.name, kind: "skill" }
+        : { ...c, kind: "command" },
     // It opens on the model the person's config names, even one it no longer runs.
     models: async (ask) => {
       const said = (await ask("_providers/models")) as { knownModels?: { id?: unknown }[] } | null;
@@ -238,11 +250,25 @@ export function kiro(options: BuiltinOptions = {}): AgentDefinition<"kiro"> {
     env: options.env ?? {},
     lateModels: true,
     read: kiroContext,
+    readCommand: kiroCommand,
     serverOf: (call) => {
       const server = metaOf(call, "kiro")?.serverName;
       return typeof server === "string" ? server : null;
     },
   });
+}
+
+/** Kiro says what each is, and where it came from. Folders with a dot hold a program's own records. */
+function kiroCommand(c: Command): Command | null {
+  if (c.name.startsWith(".")) return null;
+  const kiro = metaOf(c.raw, "kiro");
+  const type = kiro?.type;
+  const source = (kiro?.resource as Raw | undefined)?.source as Raw | undefined;
+  return {
+    ...c,
+    kind: type === "skill" ? "skill" : type === "custom-agent" ? "agent" : null,
+    from: typeof source?.origin === "string" ? source.origin : null,
+  };
 }
 
 const WINDOWS = [128_000, 200_000, 256_000, 400_000, 1_000_000, 2_000_000];

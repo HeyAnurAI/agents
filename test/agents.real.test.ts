@@ -75,6 +75,24 @@ describe.each(IDS)("%s", (agent) => {
     await again.close({ delete: true });
   });
 
+  it.runIf(here.get(agent))("runs a project's skill by name, told something first", async () => {
+    const cwd = folder();
+    for (const at of [".claude/skills", ".agents/skills", ".kiro/skills"]) {
+      mkdirSync(path.join(cwd, at, "zebra-check"), { recursive: true });
+      writeFileSync(
+        path.join(cwd, at, "zebra-check", "SKILL.md"),
+        "---\nname: zebra-check\ndescription: Test only. Use only when run by name.\n---\n\n" +
+          "Use no tools. Reply with ZEBRA, then the word given after the command.\n",
+      );
+    }
+    const session = await agents.open({ agent, cwd, ...cheap });
+    const done = await session.run("zebra-check", { input: "marmalade", context: "We go in May." })
+      .result;
+    expect(session.commands.some((c) => c.name === "zebra-check")).toBe(true);
+    expect(done.allText).toMatch(/ZEBRA.*marmalade/is);
+    await session.close({ delete: true });
+  });
+
   it.runIf(here.get(agent))("stops when cancelled, and carries on", async () => {
     const session = await agents.open({ agent, cwd: folder(), ...cheap });
     const turn = session.send("Count from 1 to 400 in words, one per line.");

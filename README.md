@@ -82,6 +82,7 @@ own. In a packaged app, leave that copy out.
 | `context`          | How full its context is: `used` of `size` tokens                                     |
 | `compaction`       | It summarised its context                                                            |
 | `choices`          | Its models, modes or efforts changed                                                 |
+| `commands`         | The [commands and skills](#commands-and-skills) it offers were listed, or changed    |
 | `teammate`         | What a [teammate](#agents-working-together) is doing                                 |
 | `opened`, `closed` | The session opened or closed in its agent                                            |
 | `notice`           | Something your app may want to show                                                  |
@@ -147,6 +148,25 @@ await agents.open({
   save memory, and open again by themselves with their next message (`limits`, `agents.setLimits`).
 - **What an agent can't do** fails with `unsupported` when the session opens. It is never left out
   quietly.
+
+### Commands and skills
+
+An agent's own slash commands, and the skills the person, the project or a plugin added to it:
+
+```ts
+const commands = await agents.commands("codex", { cwd }); // for a menu, before any session
+// [{ name: "pdf", invoke: "$pdf", description: "…", hint: null, kind: "skill", from: null, … }]
+
+const turn = session.run("pdf", { input: "report.pdf", context: "The report is for Ana." });
+```
+
+- `run` writes the command as its agent does (`/review` in Claude Code, `$pdf` in Codex), so one menu
+  works for every agent. `context` goes before it, in a part of its own: sent any other way, an agent
+  may take it as the command's input, or not see a command at all.
+- `session.commands` is a session's own list. It comes a moment after the session opens, with a
+  `commands` event.
+- `kind` and `from` say what each is and where it came from, where the agent does; null where not.
+- A command the agent doesn't offer fails with `unsupported`, and nothing is sent.
 
 ### An agent that only talks
 

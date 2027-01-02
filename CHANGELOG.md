@@ -5,6 +5,13 @@ before 1.0, a minor release may change the interface, and says how here.
 
 ## Unreleased
 
+### Added
+
+- The commands and skills an agent offers: `session.commands`, a `commands` event when they change, and
+  `agents.commands("codex", { cwd })` for a menu before any session. They used to arrive as `other`.
+- `session.run("review", { input, context })` runs one in the agent's own way, with what the agent
+  should know for it kept apart from its input.
+
 ## 0.2.0 (2026-12-26)
 
 ### Added
