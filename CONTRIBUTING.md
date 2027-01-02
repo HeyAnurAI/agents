@@ -18,6 +18,12 @@ the session or the connection.
 What belongs here: whatever an app that runs agents would want, whoever wrote it. What to do with
 an agent, such as roles, workflows or prompts, is the app's.
 
+## Upgrading packages
+
+On a branch: `pnpm upgrade:list` shows what's newer, `pnpm upgrade:latest` updates everything but
+TypeScript (it stays on 6 until typescript-eslint supports 7), and `pnpm upgrade:test` installs,
+checks and tests. A newer adapter or ACP SDK also runs `pnpm test:real`.
+
 ## Releasing
 
 From a clean `main` that's up to date, `pnpm release patch`, `minor` or `major` works out the next

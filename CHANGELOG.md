@@ -5,6 +5,13 @@ before 1.0, a minor release may change the interface, and says how here.
 
 ## Unreleased
 
+### Changed
+
+- **Needs Node 22.13 or newer**, or Electron or Bun of the same age; it was 22. cross-spawn 8, which
+  starts the agents, asks for it.
+- On Windows, a program whose path has a `^` or `%` in it fails with an error instead of being run.
+- Tested with Claude Code's adapter 0.120.1.
+
 ## 0.3.0 (2027-01-02)
 
 ### Added

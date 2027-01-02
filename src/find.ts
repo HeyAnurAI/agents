@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { access, constants } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import spawn from "cross-spawn";
+import { spawn } from "cross-spawn";
 import { AgentError } from "./errors.ts";
 import { childEnv } from "./process.ts";
 
@@ -79,7 +79,7 @@ export function programVersion(file: string, pathEnv: string): Promise<string | 
       clearTimeout(timer);
       resolve(/\d+\.\d+\.\d+/.exec(out)?.[0] ?? null);
     };
-    child.stdout?.on("data", (d: Buffer) => (out += d.toString()));
+    child.stdout.on("data", (d: Buffer) => (out += d.toString()));
     child.on("error", done);
     child.on("close", done);
   });
