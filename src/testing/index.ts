@@ -5,6 +5,8 @@ import type { AgentDefinition, Raw } from "../types.ts";
 export type ScriptedTurn = {
   /** The message it was sent, its text parts joined. */
   prompt: string;
+  /** Those text parts, each on its own. */
+  parts: readonly string[];
   sessionId: string;
   /** Aborts when the turn is cancelled. */
   signal: AbortSignal;
@@ -27,6 +29,8 @@ export type ScriptedAgentOptions<Id extends string> = {
   reply: (turn: ScriptedTurn) => AsyncIterable<string> | string | Promise<string>;
   /** Its models, modes and efforts, as ACP's `configOptions`. */
   configOptions?: Raw[];
+  /** The commands it lists once a session opens, as ACP's `availableCommands`. */
+  commands?: Raw[];
   capabilities?: acp.AgentCapabilities;
   /** The sign-ins it offers, as ACP's `authMethods`. */
   authMethods?: acp.AuthMethod[];
@@ -93,11 +97,24 @@ export function scriptedAgent<const Id extends string = "scripted">(
           },
         };
       })
-      .onRequest(a.session.new, ({ params }) => {
+      .onRequest(a.session.new, ({ params, client }) => {
         heard("session/new", params);
         const sessionId = `session-${String(++count)}`;
         open.set(sessionId, params);
         known.add(sessionId);
+        // A moment after it opens, as real agents do.
+        if (options.commands)
+          setTimeout(() => {
+            void client
+              .notify(acp.methods.client.session.update, {
+                sessionId,
+                update: {
+                  sessionUpdate: "available_commands_update",
+                  availableCommands: options.commands as never,
+                },
+              })
+              .catch(() => undefined);
+          }, 5);
         return { sessionId, configOptions: config as never };
       })
       .onRequest(a.session.resume, ({ params }) => reopen("session/resume", params))
@@ -134,8 +151,10 @@ export function scriptedAgent<const Id extends string = "scripted">(
         const say = (text: string): Promise<void> =>
           update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
         try {
+          const parts = params.prompt.flatMap((b) => (b.type === "text" ? [b.text] : []));
           const said = options.reply({
-            prompt: params.prompt.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n"),
+            prompt: parts.join("\n"),
+            parts,
             sessionId,
             signal: stop.signal,
             session,

@@ -39,6 +39,8 @@ export type SessionEvent = { raw?: Raw } & (
   | { type: "compaction"; id: string; status: "in_progress" | "completed" | "failed" }
   /** The session's models, modes or efforts changed. */
   | { type: "choices"; choices: readonly Choice[] }
+  /** The commands and skills its agent offers were listed, or changed. */
+  | { type: "commands"; commands: readonly Command[] }
   /** What a teammate is doing, in its lead's session. */
   | { type: "teammate"; name: string; event: TeammateEvent }
   /** The session is open in the agent; `resumed` when it was there before. */
@@ -77,6 +79,34 @@ export type Picks = {
   effort?: string | undefined;
   mode?: string | undefined;
   [id: string]: string | undefined;
+};
+
+// ── Commands ──────────────────────────────────────────────────────────────────
+
+/** A command or skill the agent offers: its own, the person's, the project's or a plugin's. */
+export type Command = {
+  /** Its name alone, with no sign before it: "review". Two can share one, as a command and a skill. */
+  name: string;
+  /** What runs it in this agent, such as "/review" or "$review". No two share one. */
+  invoke: string;
+  description: string | null;
+  /** What it takes after its name, in the agent's words: "<branch>". */
+  hint: string | null;
+  /** Null where the agent doesn't say: most don't tell a skill from a command of their own. */
+  kind: "command" | "skill" | "agent" | null;
+  /** Where it was installed, in the agent's words, such as "user" or "project"; null where it doesn't say. */
+  from: string | null;
+  raw: Raw;
+};
+
+export type RunOptions = {
+  /** What follows the command, such as a branch to review. */
+  input?: string;
+  /** What the agent should know for it, such as the doc in front: sent before it, apart from its input. */
+  context?: Prompt;
+  signal?: AbortSignal;
+  /** A JSON Schema for its answer, as in `send`. */
+  json?: Raw;
 };
 
 // ── Permission ────────────────────────────────────────────────────────────────
@@ -225,6 +255,8 @@ export type AgentDefinition<Id extends string = string> = {
   lateModels?: boolean;
   /** Read an update its own way: an event, null to leave it out, undefined for the usual way. */
   read?: (update: Raw) => SessionEvent | null | undefined;
+  /** A command it lists, its own way: changed, or null to leave it out. */
+  readCommand?: (command: Command) => Command | null;
   /** The MCP server a tool call goes to, from fields the model can't write. */
   serverOf?: (call: Raw) => string | null;
   /**

@@ -8,18 +8,20 @@ import type {
 import { choiceFor, choicesOf, keepModels, modelsPending, ordered, picked } from "./choices.ts";
 import type { Connection } from "./connection.ts";
 import { AgentError, agentError, sessionGone } from "./errors.ts";
-import { addUsage, eventOf, merge, mergeCall, toolOf, usageOf } from "./read.ts";
+import { addUsage, commandsOf, eventOf, merge, mergeCall, toolOf, usageOf } from "./read.ts";
 import { shapeOf, type Shape } from "./json.ts";
 import type { Team } from "./team.ts";
 import { TurnControl, type Turn } from "./turn.ts";
 import type {
   AgentDefinition,
   Choice,
+  Command,
   McpServer,
   PermissionHandler,
   Picks,
   Prompt,
   Raw,
+  RunOptions,
   SavedSession,
   SessionEvent,
   SessionOptions,
@@ -44,6 +46,13 @@ const CANCEL_MS = 45_000;
 const LEAVE_MS = 10_000;
 /** How long to wait for a list of models that comes after its session has opened. */
 const LATE_MODELS_MS = 8_000;
+/** How long to wait for a first list of commands, which comes a moment after its session opens. */
+const FIRST_COMMANDS_MS = 5_000;
+/**
+ * A list with no newer one for this long is whole. Kiro lists the project's skills 165 ms after
+ * its own, and Claude Code some of a plugin's up to 0.9 s after the rest (2027-01-02).
+ */
+const COMMANDS_SETTLE_MS = 1_200;
 
 const CANCELLED: RequestPermissionResponse = { outcome: { outcome: "cancelled" } };
 
@@ -67,6 +76,9 @@ export class Session {
   #conn: Connection | null = null;
   #opening: Promise<void> | null = null;
   #choices: readonly Choice[] = [];
+  /** Null until its agent first lists them. */
+  #commands: readonly Command[] | null = null;
+  #commandsAt = 0;
   /** The newest turn sent, which may still wait for a cancelled one to end. */
   #turn: TurnControl | null = null;
   /** The turn its agent is on: what it says and asks belongs to this one. */
@@ -128,6 +140,14 @@ export class Session {
     return this.#choices;
   }
 
+  /**
+   * The commands and skills its agent offers now. They come a moment after it opens, with a
+   * `commands` event; an agent that lists none leaves this empty.
+   */
+  get commands(): readonly Command[] {
+    return this.#commands ?? [];
+  }
+
   /** Whether a turn is running. */
   get running(): boolean {
     return this.#turn !== null;
@@ -167,6 +187,29 @@ export class Session {
    * answer that doesn't match is sent back once, to be put right.
    */
   send(prompt: Prompt, options: { signal?: AbortSignal; json?: Raw } = {}): Turn {
+    return this.#start(options, (ask) => [...blocksOf(prompt), ...ask]);
+  }
+
+  /**
+   * Run one of its agent's commands or skills, by name or as `commands` gives it: a turn, as
+   * `send` starts. One it doesn't offer fails with `unsupported`, and nothing is sent.
+   */
+  run(command: string | Command, options: RunOptions = {}): Turn {
+    const { input = "", context = [] } = options;
+    return this.#start(options, async (ask) => {
+      const { invoke } = typeof command === "string" ? await this.#command(command) : command;
+      // A command is read from the start of its own part, and takes all that follows as its
+      // input: whatever else the agent is told goes before it.
+      const text = input.trim() ? `${invoke} ${input.trim()}` : invoke;
+      return [...blocksOf(context), ...ask, { type: "text", text }];
+    });
+  }
+
+  #start(
+    options: { signal?: AbortSignal; json?: Raw },
+    /** The message, given how its answer is to be shaped. Worked out once the session is open. */
+    message: (ask: ContentBlock[]) => ContentBlock[] | Promise<ContentBlock[]>,
+  ): Turn {
     const control = new TurnControl(options.signal);
     const before = this.#turn;
     if (this.#closed) control.fail(this.#closedError());
@@ -183,10 +226,8 @@ export class Session {
         return control.turn;
       }
       this.#turn = control;
-      const blocks: ContentBlock[] =
-        typeof prompt === "string" ? [{ type: "text", text: prompt }] : [...prompt];
-      if (shape) blocks.push({ type: "text", text: shape.ask });
-      void this.#run(control, blocks, shape, before?.settled);
+      const ask: ContentBlock[] = shape ? [{ type: "text", text: shape.ask }] : [];
+      void this.#run(control, () => message(ask), shape, before?.settled);
     }
     return control.turn;
   }
@@ -500,6 +541,50 @@ export class Session {
     return this.#choices;
   }
 
+  /**
+   * Its commands once its agent has listed them all, or as soon as `enough` has what it wants.
+   * An agent may list them in stages, or never. @internal
+   */
+  async allCommands(
+    enough: (commands: readonly Command[]) => boolean = () => false,
+  ): Promise<readonly Command[]> {
+    await new Promise<void>((resolve) => {
+      let timer: NodeJS.Timeout | undefined;
+      const done = (): void => {
+        off();
+        clearTimeout(timer);
+        resolve();
+      };
+      const wait = (): void => {
+        clearTimeout(timer);
+        if (this.#commands && enough(this.#commands)) {
+          done();
+          return;
+        }
+        const left = this.#commands
+          ? this.#commandsAt + COMMANDS_SETTLE_MS - Date.now()
+          : FIRST_COMMANDS_MS;
+        timer = setTimeout(done, Math.max(0, left));
+      };
+      const off = this.on((e) => {
+        if (e.type === "commands") wait();
+        else if (e.type === "closed") done();
+      });
+      wait();
+    });
+    return this.commands;
+  }
+
+  async #command(name: string): Promise<Command> {
+    // What runs it is its alone; a name two share is the first's, as the agent lists them.
+    const find = (commands: readonly Command[]): Command | undefined =>
+      commands.find((c) => c.invoke === name) ?? commands.find((c) => c.name === name);
+    const found = find(await this.allCommands((listed) => !!find(listed)));
+    if (!found)
+      throw new AgentError("unsupported", `${this.#definition.name} has no command "${name}".`);
+    return found;
+  }
+
   async #apply(conn: Connection, picks: Picks): Promise<void> {
     for (const [name, value] of ordered(picks)) {
       // One it doesn't list may still be known to it: it is asked, and what it did is checked.
@@ -539,6 +624,12 @@ export class Session {
   #update(conn: Connection, u: Raw): void {
     if (u.sessionUpdate === "config_option_update") {
       this.#chose(conn, u.configOptions, u);
+      return;
+    }
+    if (u.sessionUpdate === "available_commands_update") {
+      this.#commands = commandsOf(u.availableCommands, this.#definition.readCommand);
+      this.#commandsAt = Date.now();
+      this.emit({ type: "commands", commands: this.#commands, raw: u });
       return;
     }
     // Its history, said again as it loads: only how full its context is still holds.
@@ -616,7 +707,7 @@ export class Session {
 
   async #run(
     control: TurnControl,
-    prompt: ContentBlock[],
+    message: () => ContentBlock[] | Promise<ContentBlock[]>,
     shape: Shape | null,
     before?: Promise<void>,
   ): Promise<void> {
@@ -638,8 +729,11 @@ export class Session {
       let usage: Usage | null = null;
       let corrected = false;
       let fresh = !control.cancelled && (await control.unlessCancelled(this.open())) === true;
+      let prompt = control.cancelled
+        ? []
+        : await control.unlessCancelled(Promise.resolve(message()));
       for (;;) {
-        if (control.cancelled) {
+        if (control.cancelled || !prompt) {
           control.end("cancelled");
           return;
         }
@@ -722,6 +816,9 @@ export class Session {
     }
   }
 }
+
+const blocksOf = (prompt: Prompt): readonly ContentBlock[] =>
+  typeof prompt === "string" ? [{ type: "text", text: prompt }] : prompt;
 
 function acpServer(s: McpServer): AcpMcpServer {
   const pairs = (record: Record<string, string> = {}): { name: string; value: string }[] =>

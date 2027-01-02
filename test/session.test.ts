@@ -3,10 +3,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   Agents,
   AgentError,
+  claudeCode,
+  codex,
+  kiro,
+  type AgentDefinition,
+  type Command,
   type PermissionHandler,
   type Raw,
   type SessionEvent,
 } from "../src/index.ts";
+import { commandsOf } from "../src/read.ts";
 import { scriptedAgent, type ScriptedAgentOptions } from "../src/testing/index.ts";
 
 const cwd = process.cwd();
@@ -33,6 +39,136 @@ const code = (p: Promise<unknown>) =>
     (e: unknown) => (e as AgentError).code,
   );
 const tool = (u: object) => ({ sessionUpdate: "tool_call_update", toolCallId: "t1", ...u });
+
+describe("commands", () => {
+  const commands = [
+    { name: "review", description: "Reviews a change", input: { hint: "<branch>" } },
+    { name: "/plan", description: "Plans first" },
+    { name: "$review", description: "A skill of the same name" },
+    { name: "review", description: "Said twice" },
+    { name: "" },
+  ];
+  const dollar = {
+    readCommand: (c: Command) =>
+      c.name.startsWith("$") ? { ...c, name: c.name.slice(1), invoke: c.name } : c,
+  };
+
+  it("are listed before any session, each once, with what runs it", async () => {
+    const { agents, agent } = run(() => "", { commands, definition: dollar });
+    const listed = await agents.commands("scripted", { cwd });
+    expect(listed.map((c) => [c.name, c.invoke, c.hint])).toEqual([
+      ["review", "/review", "<branch>"],
+      ["plan", "/plan", null],
+      ["review", "$review", null],
+    ]);
+    expect(agent.requests.some((r) => r.method === "session/prompt")).toBe(false);
+  });
+
+  it("are told of as they change", async () => {
+    const { open } = run(
+      async ({ update }) => {
+        await update({ sessionUpdate: "available_commands_update", availableCommands: [] });
+        return "";
+      },
+      { commands },
+    );
+    const session = await open();
+    const heard: number[] = [];
+    session.on((e) => e.type === "commands" && heard.push(e.commands.length));
+    await session.send("Hi").result;
+    expect(heard.at(-1)).toBe(0);
+    expect(session.commands).toEqual([]);
+  });
+
+  it("run with their input in a part of their own, after what the agent is told", async () => {
+    const sent: (readonly string[])[] = [];
+    const { open } = run(
+      ({ parts }) => {
+        sent.push(parts);
+        return "ok";
+      },
+      { commands, definition: dollar },
+    );
+    const session = await open();
+    await session.run("review", { input: " main ", context: "The doc" }).result;
+    await session.run("plan").result;
+    await session.run("$review").result;
+    expect(sent).toEqual([["The doc", "/review main"], ["/plan"], ["$review"]]);
+  });
+
+  it("run with the shape of their answer before them, never as their input", async () => {
+    const sent: (readonly string[])[] = [];
+    const { open } = run(
+      ({ parts }) => {
+        sent.push(parts);
+        return '{"ok":true}';
+      },
+      { commands },
+    );
+    const json = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] };
+    const done = await (await open()).run("plan", { json }).result;
+    expect(done.json).toEqual({ ok: true });
+    expect(sent[0]?.at(-1)).toBe("/plan");
+  });
+
+  it("run though the agent lists them in stages", async () => {
+    let more = (): void => undefined;
+    const { open } = run(
+      ({ prompt, update }) => {
+        more = () =>
+          void update({
+            sessionUpdate: "available_commands_update",
+            availableCommands: [...commands, { name: "late" }],
+          });
+        return prompt;
+      },
+      { commands },
+    );
+    const session = await open();
+    await session.send("Hi").result;
+    setTimeout(() => more(), 100);
+    expect((await session.run("late").result).text).toBe("/late");
+  });
+
+  it("fail when the agent doesn't offer them, with nothing sent", async () => {
+    const { open, agent } = run(() => "", { commands });
+    const session = await open();
+    expect(await code(session.run("nope").result)).toBe("unsupported");
+    expect(agent.requests.some((r) => r.method === "session/prompt")).toBe(false);
+    expect((await session.send("Still here").result).stopReason).toBe("end_turn");
+  });
+
+  it("leave an agent that lists none with none", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { agents } = run(() => "");
+    const listed = agents.commands("scripted", { cwd });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await listed).toEqual([]);
+  });
+
+  it("of the built-in agents are read as each writes them", () => {
+    const read = (d: AgentDefinition, raw: Raw) =>
+      commandsOf([raw], d.readCommand).map(({ raw: _raw, ...c }) => c);
+    expect(read(codex(), { name: "$pdf", description: "Reads PDFs" })).toEqual([
+      {
+        name: "pdf",
+        invoke: "$pdf",
+        description: "Reads PDFs",
+        hint: null,
+        kind: "skill",
+        from: null,
+      },
+    ]);
+    expect(
+      read(claudeCode(), { name: "tidy", description: "Tidies (it does) (project)" }),
+    ).toMatchObject([{ description: "Tidies (it does)", from: "project" }]);
+    expect(read(kiro(), { name: ".records-1" })).toEqual([]);
+    const _meta = { kiro: { type: "skill", resource: { source: { origin: "workspace" } } } };
+    expect(read(kiro(), { name: "tidy", _meta })).toMatchObject([
+      { kind: "skill", from: "workspace" },
+    ]);
+  });
+});
 
 describe("a turn", () => {
   it("streams its text and gives it whole", async () => {

@@ -1,5 +1,5 @@
 /** ACP's session updates as this library's events. @internal */
-import type { Raw, SessionEvent, ToolCall, ToolStatus, Usage } from "./types.ts";
+import type { Command, Raw, SessionEvent, ToolCall, ToolStatus, Usage } from "./types.ts";
 
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const list = (v: unknown): readonly unknown[] => (Array.isArray(v) ? v : []);
@@ -84,6 +84,31 @@ export function eventOf(u: Raw): SessionEvent {
       };
   }
   return { type: "other", raw: u };
+}
+
+/** The commands an agent lists, each once, by what runs it. */
+export function commandsOf(
+  listed: unknown,
+  own: (command: Command) => Command | null = (c) => c,
+): readonly Command[] {
+  const commands = new Map<string, Command>();
+  for (const raw of list(listed)) {
+    if (!object(raw)) continue;
+    // ACP names them without the slash; an agent that writes it means the same.
+    const name = str(raw.name)?.replace(/^\//, "");
+    if (!name) continue;
+    const command = own({
+      name,
+      invoke: `/${name}`,
+      description: str(raw.description) || null,
+      hint: str((raw.input as Raw | null | undefined)?.hint) || null,
+      kind: null,
+      from: null,
+      raw,
+    });
+    if (command && !commands.has(command.invoke)) commands.set(command.invoke, command);
+  }
+  return [...commands.values()];
 }
 
 /** A prompt's token counts. No stable part of ACP has them yet; agents send them all the same. */
