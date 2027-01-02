@@ -5,6 +5,8 @@ before 1.0, a minor release may change the interface, and says how here.
 
 ## Unreleased
 
+## 0.5.0 (2027-01-02)
+
 ### Changed
 
 - **The adapters for Claude Code and Codex come with this package**, in the versions it was tested
